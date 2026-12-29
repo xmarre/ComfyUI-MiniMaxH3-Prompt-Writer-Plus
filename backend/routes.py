@@ -13,6 +13,7 @@ from uuid import uuid4
 from aiohttp import web
 from server import PromptServer
 
+from . import briefs
 from .assembly import AssemblyError, assemble_lyrics_request, assemble_refinement, assemble_request
 from .catalog import discover_models_with_diagnostics, find_model, model_setup_catalog
 from .comfy_state import comfyui_runtime_snapshot
@@ -953,6 +954,7 @@ async def _generate_continuum(
 
 
 routes = PromptServer.instance.routes
+briefs.register(routes, ROUTE_PREFIX)
 
 
 @routes.get(f"{ROUTE_PREFIX}/status")
@@ -1126,6 +1128,10 @@ async def assemble(request: web.Request) -> web.Response:
     if body is None:
         return _error("INVALID_REQUEST", "Expected a JSON object.", status=400)
     try:
+        await briefs.resolve(request, body)
+    except briefs.BriefError as error:
+        return _error("BRIEF_ERROR", str(error), status=error.status)
+    try:
         assembled = assemble_request(body)
     except AssemblyError as error:
         return _error(error.code, error.message, status=400, details=error.details)
@@ -1140,6 +1146,10 @@ async def generate(request: web.Request) -> web.Response:
     body = await _json_body(request)
     if body is None:
         return _error("INVALID_REQUEST", "Expected a JSON object.", status=400)
+    try:
+        await briefs.resolve(request, body)
+    except briefs.BriefError as error:
+        return _error("BRIEF_ERROR", str(error), status=error.status)
 
     required = ("mode", "creative_brief", "model_id", "session_id") if body.get("mode") == "Music3" else ("mode", "creative_brief", "model_id", "session_id", "aspect_ratio", "duration_seconds")
     missing = [key for key in required if not body.get(key)]

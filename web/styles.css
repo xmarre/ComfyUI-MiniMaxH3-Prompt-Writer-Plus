@@ -756,3 +756,34 @@ body.h3ps-modal-open { overflow: hidden; }
   .h3ps-contact-sheet { min-height: 250px; max-height: 430px; }
   .h3ps-contact-sheet img { max-height: 430px; }
 }
+
+.h3ps-root .h3ps-library-open, .h3ps-library :is(button,input,select,textarea) {
+  background: #262a31; color: #eef0f4; border: 1px solid #474c56; border-radius: 6px;
+  padding: 7px 10px; font: 13px/1.4 system-ui; min-width: 0;
+}
+.h3ps-root .h3ps-library-open { margin-top: 6px; font-size: 11px; }
+.h3ps-library { width: min(940px,94vw); max-height: 92vh; padding: 18px; border: 1px solid #474c56;
+  color: #eef0f4; background: #191c21; border-radius: 12px; font: 14px system-ui; color-scheme: dark; }
+.h3ps-library, .h3ps-library * { box-sizing: border-box; }
+.h3ps-library::backdrop { background: #000a; }
+.h3ps-library :is(header,form,footer) { display: flex; align-items: center; justify-content: space-between; gap: 6px; }
+.h3ps-library footer { flex-wrap: wrap; }
+.h3ps-library fieldset { border: none; margin: 14px 0 0; padding: 0; min-width: 0; }
+.h3ps-library section { display: grid; grid-template-columns: minmax(0, 2fr) minmax(0, 3fr); gap: 16px; margin: 14px 0; }
+.h3ps-library section > div { display: grid; grid-template-rows: auto minmax(0,1fr) auto; gap: 8px; height: min(54vh,560px); }
+.h3ps-library input { flex: 1; }
+.h3ps-library textarea { width: 100%; height: 100%; resize: none; background: #15181c; }
+.h3ps-library [data-results] { overflow: auto; }
+.h3ps-library [data-results] button { display: block; width: 100%; text-align: left; margin-bottom: 4px; }
+.h3ps-library [data-results] :is(strong,small) { display: block; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+.h3ps-library small, .h3ps-library [role=status] { color: #bec5cf; }
+.h3ps-library [role=status] { min-height: 20px; overflow-wrap: anywhere; }
+.h3ps-library button:enabled, .h3ps-root .h3ps-library-open { cursor: pointer; }
+.h3ps-library button:disabled { opacity: .5; }
+.h3ps-library button:is(:enabled:hover,[aria-pressed=true]), .h3ps-root .h3ps-library-open:hover { border-color: #ff7356; background: #45322e; }
+.h3ps-library :is([data-create],[data-load]) { background: #88402e; }
+.h3ps-library [data-delete] { color: #ffa493; }
+@media (max-width: 740px) {
+  .h3ps-library section { grid-template-columns: minmax(0,1fr); }
+  .h3ps-library section > div { height: max(260px,35vh); }
+}
