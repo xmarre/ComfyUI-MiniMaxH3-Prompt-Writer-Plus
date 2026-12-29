@@ -340,6 +340,7 @@ class ContinuumRouteTests(unittest.IsolatedAsyncioTestCase):
             {"prompt": json.dumps(_plan(3))},
             {"prompt": "Prompt one."},
             {"prompt": "[5-10s]\nNested reserved header."},
+            {"prompt": "[5-10s]\nNested reserved header again."},
         ])
         chunk_assembled = {
             "input": {
@@ -366,6 +367,22 @@ class ContinuumRouteTests(unittest.IsolatedAsyncioTestCase):
         self.assertIn("Chunk 2", error["message"])
         self.assertEqual(error["details"]["chunk_index"], 2)
         unload.assert_awaited_once_with(backend, model, body)
+
+    async def test_a_rejected_chunk_is_generated_once_more_and_keeps_the_sequence(self):
+        with self.assertLogs(routes.LOGGER, "WARNING") as logs:
+            response, stage, _backend = await self.run_sequence([
+                {"prompt": json.dumps(_plan())},
+                {"prompt": "One."},
+                {"prompt": "<Subject 9> enters."},
+                {"prompt": "Two."},
+            ])
+        self.assertEqual(response.status, 200)
+        payload = self.payload(response)
+        self.assertTrue(payload["prompt"].endswith("[0-5s]\nOne.\n\n[5-10s]\nTwo."))
+        self.assertEqual([item["regenerated"] for item in payload["chunk_results"]], [False, True])
+        self.assertEqual(payload["sequence_request_count"], 4)
+        self.assertEqual(len({call.kwargs["seed"] for call in stage.await_args_list}), 4)
+        self.assertIn("CONTINUUM_SUBJECT_IDENTITY_DRIFT", logs.output[0])
 
     async def test_pending_cancellation_stops_before_the_first_chunk(self):
         unload = AsyncMock()

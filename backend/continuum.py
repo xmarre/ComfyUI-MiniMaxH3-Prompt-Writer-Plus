@@ -59,6 +59,11 @@ def subject_tags(text: str) -> set[str]:
     }
 
 
+def continuum_plan_subjects(assembled: dict[str, Any]) -> set[str]:
+    plan = assembled["input"].get("continuum_plan", {})
+    return {item["id"] for item in plan.get("global", {}).get("subject_anchors", [])}
+
+
 def _subject_alpha_alias_number(value: str) -> int:
     return ord(value.upper()) - ord("A") + 1
 
@@ -1375,9 +1380,7 @@ def validate_generated_chunk(prompt: str, assembled: dict[str, Any]) -> str:
             "A generated chunk introduced reference labels outside the declared downstream sequence inventory.",
             {"unexpected": sorted(unexpected), "allowed": sorted(allowed)},
         )
-    planned_subjects = {
-        item["id"] for item in assembled["input"].get("continuum_plan", {}).get("global", {}).get("subject_anchors", [])
-    }
+    planned_subjects = continuum_plan_subjects(assembled)
     actual_subjects = subject_tags(value)
     unexpected_subjects = actual_subjects - planned_subjects
     if unexpected_subjects:

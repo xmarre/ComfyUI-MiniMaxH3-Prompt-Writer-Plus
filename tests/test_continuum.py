@@ -6,6 +6,7 @@ import unittest
 from unittest.mock import patch
 
 from backend.assembly import AssemblyError
+from backend.h3_pipeline import run_h3_pipeline
 from backend.continuum import (
     CONTINUUM_SCHEMA_VERSION,
     ContinuumError,
@@ -1146,6 +1147,30 @@ class ContinuumAssemblyTests(unittest.TestCase):
         self.assertEqual(raised.exception.code, "CONTINUUM_SUBJECT_IDENTITY_DRIFT")
         self.assertEqual(raised.exception.details["unexpected"], ["<Subject 1>"])
         self.assertEqual(raised.exception.details["planned"], [])
+
+    def test_an_undeclared_subject_gets_the_bounded_chunk_repair(self):
+        plan = plan_v2()
+        plan["global"]["subject_anchors"] = [{"id": "<Subject 1>", "meaning": "the host"}]
+        plan = validate_sequence_plan(plan, settings(), expected_references=set())
+        with patch("backend.assembly.STORE.manifest", return_value=manifest()):
+            assembled = assemble_continuum_chunk_request(body(), plan, 1, previous_prompt=None)
+        answers = ["<Subject 1> greets <Subject 7>.", "<Subject 1> greets a stranger."]
+        requests = []
+
+        def complete(**request):
+            requests.append(request)
+            message = {"content": answers[len(requests) - 1]}
+            return {"choices": [{"message": message, "finish_reason": "stop"}], "usage": {}}
+
+        result = run_h3_pipeline(
+            {"family": "api", "capabilities": {}}, assembled, "session",
+            {"max_output_tokens": 2048, "context_tokens": 131072},
+            complete=complete, count_text_tokens=len, is_cancelled=lambda: False, thinking=False, seed=1,
+        )
+        self.assertEqual(result["prompt"], answers[1])
+        self.assertTrue(result["format_repair_applied"])
+        self.assertIn("undeclared subject labels: <Subject 7>", requests[1]["messages"][0]["content"])
+        self.assertEqual(validate_generated_chunk(result["prompt"], assembled), answers[1])
 
     def test_generated_chunk_allows_declared_unseen_tags_and_rejects_undeclared_tags(self):
         request = body(

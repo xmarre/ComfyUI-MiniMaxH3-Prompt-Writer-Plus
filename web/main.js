@@ -2057,6 +2057,10 @@ async function startGenerationPreview() {
       showToast(studio.mode === "Music3" ? "Caption generated" : "Prompt generated", details.filter(Boolean).join(" · "));
     }
   } catch (error) {
+    if (error.code !== "GENERATION_CANCELLED") {
+      // The toast closes on the next click. This line stays under the unchanged output.
+      studio.root.querySelector(".h3ps-editor-meta span:last-child").textContent = `Last generation failed · ${error.message}`;
+    }
     if (error.code === "GENERATION_CANCELLED") {
       showToast("Generation cancelled", "The active request stopped.");
     } else if (error.code === "INSUFFICIENT_FREE_VRAM") {

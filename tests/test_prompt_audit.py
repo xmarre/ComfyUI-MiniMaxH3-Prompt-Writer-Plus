@@ -194,6 +194,7 @@ class PromptAuditTests(unittest.TestCase):
             ["unexpected reference tags: <Picture 1>"],
             set(),
             set(),
+            {"<Subject 1>"},
         )
         system = messages[0]["content"]
         self.assertIn("Continuum Timeline chunk body", system)

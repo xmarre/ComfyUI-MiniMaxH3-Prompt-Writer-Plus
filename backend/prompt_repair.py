@@ -72,6 +72,8 @@ def audit_failures(audit: dict[str, Any]) -> list[str]:
         failures.append("generated draft is missing required reference tags: " + ", ".join(audit["missing_reference_tags"]))
     if audit.get("unexpected_reference_tags"):
         failures.append("unexpected reference tags: " + ", ".join(audit["unexpected_reference_tags"]))
+    if audit.get("unexpected_subject_tags"):
+        failures.append("undeclared subject labels: " + ", ".join(audit["unexpected_subject_tags"]))
     if audit.get("unexpected_audio_task"):
         failures.append("audio reference/reuse declared without a canonically requested uploaded audio reference")
     failures.extend(audit.get("format_violations") or [])
@@ -117,12 +119,14 @@ def continuum_chunk_repair_messages(
     violations: list[str],
     expected_tags: set[str],
     allowed_tags: set[str],
+    allowed_subjects: set[str],
 ) -> list[dict[str, str]]:
     original_request = next(
         message["content"]
         for message in assembled["messages"]
         if message["role"] == "user"
     )
+    subjects = ", ".join(sorted(allowed_subjects)) or "none"
     required = ", ".join(sorted(expected_tags)) or "none"
     allowed = ", ".join(sorted(allowed_tags)) or "none"
     return [
@@ -135,7 +139,8 @@ def continuum_chunk_repair_messages(
                 "chunk body. Do not add a shared preamble, Timeline header, standalone I2VA/FL2VA/L2VA alignment line, "
                 "Reference-mode section wrapper, JSON, Markdown, or commentary. The exact public reference tags that "
                 f"must remain in this chunk body are: {required}. The exact public reference tags permitted in this "
-                f"chunk are: {allowed}. Do not add any other numbered media tag. Violations: "
+                f"chunk are: {allowed}. Do not add any other numbered media tag. The exact <Subject N> labels permitted are: "
+                f"{subjects}. Refer to any other subject with plain words and no label. Violations: "
                 + "; ".join(violations)
             ),
         },

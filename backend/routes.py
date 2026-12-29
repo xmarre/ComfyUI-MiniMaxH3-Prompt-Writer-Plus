@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import asyncio
 import json
+import logging
 import shutil
 import threading
 import time
@@ -73,6 +74,9 @@ STATE: dict[str, Any] = {
     "sequence_chunk_index": None,
     "sequence_chunk_total": None,
 }
+LOGGER = logging.getLogger(__name__)
+# Keeps the seed of a second chunk attempt apart from the seeds of all other stages.
+CHUNK_RETRY_SEED_OFFSET = 100
 STATE_LOCK = threading.RLock()
 
 BACKENDS = {
@@ -806,6 +810,7 @@ async def _generate_continuum(
             _set_sequence_progress(request_id, index, settings["chunks"])
             if _request_cancelled(request_id):
                 raise ModelError("GENERATION_CANCELLED", "Generation was cancelled.")
+            first_error: ContinuumError | None = None
             try:
                 assembled = assemble_continuum_chunk_request(
                     body,
@@ -816,17 +821,35 @@ async def _generate_continuum(
                 runtime_plan = await _preflight_sequence_stage(
                     body, model, backend, assembled, request_id
                 )
-                result = await _run_generation_stage(
-                    body=body,
-                    model=model,
-                    backend=backend,
-                    assembled=assembled,
-                    runtime_plan=runtime_plan,
-                    seed=_sequence_seed(body.get("seed"), seed_stage_offset + index - 1),
-                    unload_after=bool(body.get("unload_after", True) and index == settings["chunks"]),
-                    on_phase=on_phase,
-                )
-                prompt = validate_generated_chunk(result["prompt"], assembled)
+                while True:
+                    seed_stage = seed_stage_offset + index - 1
+                    result = await _run_generation_stage(
+                        body=body,
+                        model=model,
+                        backend=backend,
+                        assembled=assembled,
+                        runtime_plan=runtime_plan,
+                        seed=_sequence_seed(
+                            body.get("seed"),
+                            seed_stage if first_error is None else seed_stage + CHUNK_RETRY_SEED_OFFSET,
+                        ),
+                        unload_after=bool(body.get("unload_after", True) and index == settings["chunks"]),
+                        on_phase=on_phase,
+                    )
+                    stage_results.append(result)
+                    try:
+                        prompt = validate_generated_chunk(result["prompt"], assembled)
+                        break
+                    except ContinuumError as error:
+                        if first_error is not None:
+                            raise
+                        first_error = error
+                        LOGGER.warning(
+                            "[H3 Prompt Writer] Chunk %s was rejected and is generated once more: %s %s",
+                            index, error.code, json.dumps(error.details, default=str),
+                        )
+                    if _request_cancelled(request_id):
+                        raise ModelError("GENERATION_CANCELLED", "Generation was cancelled.")
             except ContinuumError as error:
                 raise ModelError(
                     error.code,
@@ -842,9 +865,9 @@ async def _generate_continuum(
                     {"chunk_index": index, "cause": error.details},
                 ) from error
             prompts.append(prompt)
-            stage_results.append(result)
             chunk_results.append({
                 "index": index,
+                "regenerated": first_error is not None,
                 "prompt_audit": result.get("prompt_audit"),
                 "format_repair_attempted": bool(result.get("format_repair_attempted")),
                 "format_repair_applied": bool(result.get("format_repair_applied")),
@@ -913,6 +936,11 @@ async def _generate_continuum(
             peak_vram_mb=peak_vram_mb,
             error={"code": error.code, "message": error.message, "details": error.details},
         )
+        if error.code != "GENERATION_CANCELLED":
+            LOGGER.error(
+                "[H3 Prompt Writer] Sequence generation failed: %s %s %s",
+                error.code, error.message, json.dumps(error.details, default=str),
+            )
         status = 499 if error.code == "GENERATION_CANCELLED" else _model_error_status(error)
         return _error(error.code, error.message, status=status, details=error.details)
     except BaseException:

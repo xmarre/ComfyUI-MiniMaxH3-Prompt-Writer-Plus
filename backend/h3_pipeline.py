@@ -4,7 +4,7 @@ import base64
 import time
 from typing import Any, Callable
 
-from .continuum import continuum_chunk_format_violations
+from .continuum import continuum_chunk_format_violations, continuum_plan_subjects, subject_tags
 from .context import (
     CHAT_TEMPLATE_OVERHEAD_TOKENS,
     CONTEXT_SAFETY_TOKENS,
@@ -191,6 +191,8 @@ def _audit(
             prompt,
             preamble=preamble,
         )
+        planned_subjects = continuum_plan_subjects(assembled)
+        unexpected_subject_tags = sorted(subject_tags(prompt) - planned_subjects)
         result = {
             "mode": request_input.get("mode"),
             "continuum_stage": request_input.get("continuum_stage"),
@@ -201,10 +203,13 @@ def _audit(
             "allowed_reference_tags": sorted(allowed),
             "missing_reference_tags": [],
             "unexpected_reference_tags": unexpected_reference_tags,
+            "allowed_subject_tags": sorted(planned_subjects),
+            "unexpected_subject_tags": unexpected_subject_tags,
             "explicit_constraint_violations": constraint_violations,
             "format_violations": format_violations,
             "repair_required": bool(
                 unexpected_reference_tags
+                or unexpected_subject_tags
                 or constraint_violations
                 or format_violations
             ),
@@ -434,6 +439,7 @@ def run_h3_pipeline(
                 failed_checks,
                 repair_reference_tags,
                 allowed_reference_tags,
+                set(initial_audit["allowed_subject_tags"]),
             )
         elif missing_active_references and has_prepared_visual_media:
             format_repair_method = "multimodal reference correction"
