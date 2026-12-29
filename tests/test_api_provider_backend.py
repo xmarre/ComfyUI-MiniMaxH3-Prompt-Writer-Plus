@@ -3,6 +3,7 @@ import threading
 import time
 import unittest
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+from unittest.mock import patch
 
 from backend.models.api_provider_backend import (
     ApiConnection,
@@ -116,7 +117,15 @@ class _FakeApiHandler(BaseHTTPRequestHandler):
             except OSError:
                 pass
             return
-        if model == "stream-error":
+        if model.startswith("reasoning-"):
+            # Reasoning tokens count against max_tokens, one word for each token here.
+            reasoning = " ".join(["thought"] * 3000)
+            opening = "" if model == "reasoning-closing-tag-only" else "<think>"
+            truncated = payload["max_tokens"] < 3100
+            text = opening + reasoning + ("" if truncated else "</think>\n\nAPI_OK")
+            chunk = {"choices": [{"delta": {"content": text}, "finish_reason": "length" if truncated else "stop"}]}
+            body = f"data: {json.dumps(chunk)}\n\ndata: [DONE]\n\n".encode("utf-8")
+        elif model == "stream-error":
             body = (
                 'data: {"choices":[{"delta":{"content":"partial"},"finish_reason":null}]}\n\n'
                 'data: {"error":{"message":"upstream stopped"}}\n\n'
@@ -263,6 +272,25 @@ class ApiProviderBackendTests(unittest.TestCase):
             self.backend._fetch_models(connection)
         self.assertEqual(raised.exception.code, "API_MODEL_NOT_FOUND")
         self.assertEqual(raised.exception.details["status"], 404)
+
+    def test_private_lan_custom_endpoint_can_be_detected_as_lm_studio(self):
+        connection = self._connection()
+        connection.base_url = "http://192.168.178.20:1234/v1"
+        response = {
+            "models": [
+                {
+                    "type": "llm",
+                    "key": "lan-lm-studio-model",
+                    "max_context_length": 262144,
+                    "capabilities": {"vision": True},
+                }
+            ]
+        }
+        with patch.object(self.backend, "_request_json", return_value=(response, {})) as request_json:
+            metadata = self.backend._local_custom_model_metadata(connection)
+        request_json.assert_called_once_with(connection, "GET", "/api/v1/models")
+        self.assertEqual(connection.compatibility_profile, "lm_studio")
+        self.assertIn("lan-lm-studio-model", metadata)
 
     def test_loopback_custom_enriches_lm_studio_vision_metadata(self):
         result = self.backend.probe({
@@ -499,6 +527,14 @@ class ApiProviderBackendTests(unittest.TestCase):
         self.assertEqual(plan["kv_cache"], "provider")
         self.assertEqual(plan["context_profile"], "provider")
         self.assertEqual(plan["max_output_tokens"], 2_048)
+        continuum_plan = self.backend.preflight(
+            model,
+            {**assembled, "input": {"mode": "T2VA", "continuum_stage": "plan"}},
+            context_profile="auto",
+            kv_cache="auto",
+            thinking=False,
+        )
+        self.assertEqual(continuum_plan["max_output_tokens"], 8_192)
         music_plan = self.backend.preflight(
             model,
             {**assembled, "input": {"mode": "Music3"}},
@@ -513,6 +549,44 @@ class ApiProviderBackendTests(unittest.TestCase):
         with self.assertRaises(ModelError) as thinking:
             self.backend.preflight(model, assembled, context_profile="auto", kv_cache="auto", thinking=True)
         self.assertEqual(thinking.exception.code, "API_THINKING_UNAVAILABLE")
+
+    def _generate_with_custom(self, model_id, context_tokens):
+        configured = self.backend.probe({
+            "preset": "custom",
+            "base_url": self.base_url.replace("/v1", "/plain/v1"),
+            "model_id": model_id,
+            "custom_capabilities": {"images": True, "context_tokens": context_tokens},
+        })
+        assembled = {
+            "messages": [{"role": "user", "content": "A static wide shot of an empty room."}],
+            "media_inputs": [],
+            "input": {"mode": "T2VA", "duration_seconds": 5, "creative_brief": "An empty room."},
+        }
+        self.backend.prepare_request()
+        return self.backend.generate(
+            configured["model"], assembled, "api-test-session", thinking=False, seed=1, unload_after=True,
+        )
+
+    def test_custom_server_that_reasons_gets_tokens_for_it_and_keeps_it_out_of_the_prompt(self):
+        for model_id in ("reasoning-tags", "reasoning-closing-tag-only"):
+            with self.subTest(model=model_id):
+                result = self._generate_with_custom(model_id, 131072)
+                self.assertEqual(result["prompt"], "API_OK")
+                self.assertEqual(_FakeApiHandler.requests[-1][3]["max_tokens"], 2048 + 6144)
+                self.assertEqual(self.backend._reasoning_reserve_tokens, 0)
+
+    def test_reasoning_reserve_stays_inside_a_small_known_context(self):
+        self._generate_with_custom("plain-model", 6144)
+        sent = _FakeApiHandler.requests[-1][3]["max_tokens"]
+        self.assertGreater(sent, 2048)
+        self.assertLess(sent, 6144 - 512)
+
+    def test_unknown_context_keeps_the_answer_limit_and_names_the_setting(self):
+        with self.assertRaises(ModelError) as truncated:
+            self._generate_with_custom("reasoning-tags", None)
+        self.assertEqual(truncated.exception.code, "GENERATION_TRUNCATED")
+        self.assertIn("Known context", truncated.exception.message)
+        self.assertEqual(_FakeApiHandler.requests[-1][3]["max_tokens"], 2048)
 
     def test_generation_runs_through_shared_h3_pipeline_and_reports_provider_metrics(self):
         configured = self.backend.probe({

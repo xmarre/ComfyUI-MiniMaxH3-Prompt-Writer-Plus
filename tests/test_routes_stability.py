@@ -1,4 +1,5 @@
 import asyncio
+import io
 import json
 import sys
 import tempfile
@@ -7,6 +8,8 @@ import types
 import unittest
 from pathlib import Path
 from unittest.mock import AsyncMock, MagicMock, patch
+
+from PIL import Image
 
 
 class _FakeRoutes:
@@ -21,6 +24,7 @@ sys.modules["server"] = types.SimpleNamespace(
     PromptServer=types.SimpleNamespace(instance=types.SimpleNamespace(routes=_FakeRoutes()))
 )
 
+from backend import media as media_module  # noqa: E402
 from backend import routes  # noqa: E402
 
 
@@ -160,6 +164,40 @@ class RouteStabilityTests(unittest.IsolatedAsyncioTestCase):
         })
         self.assertEqual(payload["prompt_residency"]["ollama"]["targets"], targets)
 
+    async def test_workflow_materialization_route_commits_exact_scaled_reference_media(self):
+        image = Image.new("RGB", (640, 480), (96, 128, 160))
+        payload = io.BytesIO()
+        image.save(payload, "PNG")
+        plan = {
+            "kind": "image_scale_to_total_pixels_x",
+            "version": 1,
+            "node_class": "ImageScaleToTotalPixelsX",
+            "contract_sha": "79e831097bb7a76ade3a28359300e62332086c42",
+            "megapixels": 0.70,
+            "multiple_of": 32,
+            "resize_mode": "crop",
+            "upscale_method": "lanczos",
+        }
+        fields = [
+            _MultipartField("session_id", text=self.session_id),
+            _MultipartField("mode", text="Reference"),
+            _MultipartField("materialization_plan", text=json.dumps(plan)),
+            _MultipartField("file", filename="source.png", content=payload.getvalue(), content_type="image/png"),
+        ]
+        with tempfile.TemporaryDirectory() as directory:
+            store = media_module.MediaStore()
+            with (
+                patch.object(routes, "CACHE_ROOT", Path(directory)),
+                patch.object(routes, "STORE", store),
+            ):
+                response = await routes.materialize_workflow_reference_media(_MultipartRequest(fields))
+                body = self.payload(response)
+
+        self.assertEqual(response.status, 201)
+        self.assertEqual(len(body["assets"]), 1)
+        self.assertEqual((body["assets"][0]["width"], body["assets"][0]["height"]), (960, 704))
+        self.assertEqual(body["assets"][0]["type"], "image")
+
     async def test_ollama_resolution_passes_the_selected_host_to_detection_and_inference(self):
         host = "http://192.168.1.20:11434"
         model = {
@@ -178,6 +216,22 @@ class RouteStabilityTests(unittest.IsolatedAsyncioTestCase):
 
         self.assertEqual(resolved, model)
         probe.assert_called_once_with("gemma4:test", host)
+
+    async def test_saved_brief_uses_normal_reference_validation(self):
+        for endpoint in (routes.assemble, routes.generate):
+            body = self.generation_body("placeholder")
+            del body["creative_brief"]
+            body.update(brief_id="a" * 32, brief_revision=2)
+            with (
+                patch.object(routes.briefs, "access", return_value={"creative_brief": "Use <Video 9>."}) as read,
+                patch.object(routes.STORE, "manifest", return_value=self.reference_manifest()),
+                patch.object(routes, "_resolve_model", new_callable=AsyncMock) as model,
+            ):
+                request = _Request(body=body)
+                response = await endpoint(request)
+                read.assert_awaited_once_with(request, "read", "a" * 32, {"revision": 2})
+                self.assertEqual(self.payload(response)["error"]["code"], "REFERENCE_NOT_FOUND")
+                model.assert_not_awaited()
 
     async def test_invalid_canonical_tag_stops_generate_before_provider_resolution_or_backend_calls(self):
         body = self.generation_body("Use <Video 9> for the camera motion.")
@@ -1042,6 +1096,65 @@ class RouteStabilityTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(self.payload(response), {"assets": assets})
         self.assertNotIn(reference_key, routes.GENERATION_CACHE)
         self.assertIn(text_key, routes.GENERATION_CACHE)
+
+
+class SceneRouteTests(unittest.IsolatedAsyncioTestCase):
+    def setUp(self):
+        routes.STATE.update(active_request_id=None,media_mutation_active=False,cancel_requested=False)
+        routes.STATE.pop("scene_request_token",None)
+        routes.SCENE_CANCEL_TOKENS.clear()
+        self.idle={"available":True,"queue_running":0,"queue_pending":0,"loaded_models":0}
+        self.model={"id":"api::connection::vision","family":"api"}
+
+    async def test_idle_required_and_writer_lease_shared(self):
+        with patch.object(routes,"comfyui_runtime_snapshot",return_value={**self.idle,"queue_running":1}):
+            response=await routes.analyze_scene(_Request(body={"request_token":"scene","api_provider":{}}))
+        self.assertEqual(response.status,409)
+        self.assertIsNone(routes.STATE["active_request_id"])
+        routes.STATE["active_request_id"]="ordinary-writer"
+        with patch.object(routes,"comfyui_runtime_snapshot",return_value=self.idle):
+            response=await routes.analyze_scene(_Request(body={"request_token":"scene","api_provider":{}}))
+        self.assertEqual(response.status,409)
+        self.assertEqual(routes.STATE["active_request_id"],"ordinary-writer")
+        routes.STATE["active_request_id"]=None
+
+    async def test_cancellation_before_claim_is_not_lost(self):
+        await routes.cancel_scene_analysis(_Request(body={"request_token":"early"}))
+        with patch.object(routes,"comfyui_runtime_snapshot",return_value=self.idle),patch.object(routes.API_PROVIDER_BACKEND,"resolve_model",return_value=self.model),patch.object(routes.API_PROVIDER_BACKEND,"analyze_scene") as analyze:
+            response=await routes.analyze_scene(_Request(body={"request_token":"early","api_provider":{}}))
+        self.assertEqual(response.status,499);analyze.assert_not_called()
+        self.assertIsNone(routes.STATE["active_request_id"])
+        self.assertNotIn("scene_request_token",routes.STATE)
+
+    async def test_scoped_cancel_never_cancels_another_request(self):
+        routes.STATE.update(active_request_id="other",scene_request_token="other-token")
+        with patch.object(routes.API_PROVIDER_BACKEND,"cancel") as cancel:
+            response=await routes.cancel_scene_analysis(_Request(body={"request_token":"mine"}))
+        cancel.assert_not_called();self.assertFalse(json.loads(response.text)["cancelled"])
+        routes.STATE.update(active_request_id=None);routes.STATE.pop("scene_request_token",None)
+
+    async def test_worker_failure_releases_ownership(self):
+        request=_Request(body={"request_token":"bad","api_provider":{}})
+        request.transport=types.SimpleNamespace(is_closing=lambda:False)
+        with patch.object(routes,"comfyui_runtime_snapshot",return_value=self.idle),patch.object(routes.API_PROVIDER_BACKEND,"resolve_model",return_value=self.model),patch.object(routes.API_PROVIDER_BACKEND,"analyze_scene",side_effect=routes.ModelError("SCENE_RESPONSE_INVALID","Invalid JSON")):
+            response=await routes.analyze_scene(request)
+        self.assertGreaterEqual(response.status,400)
+        self.assertIsNone(routes.STATE["active_request_id"])
+
+    async def test_cancel_owns_worker_until_it_stops(self):
+        started=threading.Event();release=threading.Event()
+        def worker(*_):
+            started.set();release.wait(2)
+            raise routes.ModelError("GENERATION_CANCELLED","Stopped")
+        request=_Request(body={"request_token":"active","api_provider":{}})
+        request.transport=types.SimpleNamespace(is_closing=lambda:False)
+        with patch.object(routes,"comfyui_runtime_snapshot",return_value=self.idle),patch.object(routes.API_PROVIDER_BACKEND,"resolve_model",return_value=self.model),patch.object(routes.API_PROVIDER_BACKEND,"analyze_scene",side_effect=worker),patch.object(routes.API_PROVIDER_BACKEND,"cancel",side_effect=release.set):
+            task=asyncio.create_task(routes.analyze_scene(request))
+            await asyncio.to_thread(started.wait,1)
+            self.assertIsNotNone(routes.STATE["active_request_id"])
+            await routes.cancel_scene_analysis(_Request(body={"request_token":"active"}))
+            response=await task
+        self.assertEqual(response.status,499);self.assertIsNone(routes.STATE["active_request_id"])
 
 
 if __name__ == "__main__":
