@@ -139,6 +139,22 @@ def normalize_api_base_url(preset: str, value: str | None = None) -> str:
     return f"{parsed.scheme}://{authority}{path}"
 
 
+def _reasoning_is_unmanaged(preset: str, compatibility_profile: str) -> bool:
+    """True when Writer can neither switch off a server's reasoning nor learn whether it reasons."""
+    return preset == "custom" and compatibility_profile == "generic"
+
+
+def _without_embedded_reasoning(content: str) -> str:
+    """Drop a reasoning block that a server left in ``content``.
+
+    Some chat templates open the block inside the prompt, so only the closing tag reaches the client.
+    """
+    _reasoning, closing_tag, final = content.partition("</think>")
+    if closing_tag:
+        return final.lstrip()
+    return "" if content.lstrip().startswith("<think>") else content
+
+
 def _api_path(base_url: str, suffix: str) -> str:
     path = urlsplit(base_url).path.rstrip("/")
     return f"{path}/{suffix.lstrip('/')}" or "/"
@@ -189,7 +205,7 @@ class _ApiChatHandler:
             payload["max_completion_tokens"] = max_tokens
             payload["store"] = False
         else:
-            payload["max_tokens"] = max_tokens
+            payload["max_tokens"] = max_tokens + self.backend._reasoning_reserve_tokens
         # New OpenAI reasoning models and Gemini 3.6+ reject or deprecate
         # sampling controls. Keep those presets on the smallest portable set.
         if not thinking and preset in {"openrouter", "custom"}:
@@ -223,6 +239,7 @@ class ApiProviderBackend:
         self._connections: dict[str, ApiConnection] = {}
         self._connections_lock = threading.RLock()
         self.model_id: str | None = None
+        self._reasoning_reserve_tokens = 0
         self._request_count = 0
         self._usage_sources: list[str] = []
         self._provider_request_ids: list[str] = []
@@ -627,6 +644,11 @@ class ApiProviderBackend:
             "connection_verified": connection.connection_verified,
         }
 
+    def _compatibility_profile(self, model_info: dict[str, Any]) -> str:
+        with self._connections_lock:
+            connection = self._connections.get(str(model_info.get("api_connection_id") or ""))
+        return connection.compatibility_profile if connection is not None else "generic"
+
     def disconnect(self, connection_id: str) -> bool:
         with self._connections_lock:
             connection = self._connections.pop(connection_id, None)
@@ -706,6 +728,16 @@ class ApiProviderBackend:
                 },
             )
         max_output_tokens = min(desired_output, available_output)
+        reasoning_reserve_tokens = 0
+        if known_context is not None and _reasoning_is_unmanaged(
+            str(model_info.get("api_preset") or ""),
+            self._compatibility_profile(model_info),
+        ):
+            # The server can reason before it answers, and those tokens count against max_tokens. A second share of
+            # the answer budget stays free, because a repair request also carries the first answer.
+            reasoning_reserve_tokens = max(0, min(THINKING_OUTPUT_TOKENS, available_output - 2 * max_output_tokens))
+            if isinstance(provider_max_output, int) and provider_max_output > 0:
+                reasoning_reserve_tokens = min(reasoning_reserve_tokens, provider_max_output - max_output_tokens)
         return {
             "requested_context_profile": "auto",
             "context_profile": "provider",
@@ -720,6 +752,7 @@ class ApiProviderBackend:
             "reserved_output_tokens": max_output_tokens + CONTEXT_SAFETY_TOKENS,
             "thinking_budget_reduced": thinking and max_output_tokens < THINKING_OUTPUT_TOKENS,
             "context_limit_known": known_context is not None,
+            "reasoning_reserve_tokens": reasoning_reserve_tokens,
         }
 
     def _request_chat_completion_stream(
@@ -827,6 +860,8 @@ class ApiProviderBackend:
         if not usage:
             usage = {"prompt_tokens": 0, "completion_tokens": estimate_text_tokens(content)}
             usage_source = "estimated" if content else "missing"
+        if connection.preset == "custom":
+            content = _without_embedded_reasoning(content)
         self._request_count += 1
         self._usage_sources.append(usage_source)
         if request_id:
@@ -862,6 +897,7 @@ class ApiProviderBackend:
                 thinking=thinking,
             )
             self.model_id = model_info["id"]
+            self._reasoning_reserve_tokens = int(runtime_plan.get("reasoning_reserve_tokens") or 0)
             try:
                 if on_phase:
                     on_phase("loading_model")
@@ -904,7 +940,16 @@ class ApiProviderBackend:
                     "upstream_providers": sorted(self._upstream_providers),
                     "server_managed_lifecycle": True,
                 }
-            except ModelError:
+            except ModelError as error:
+                if error.code == "GENERATION_TRUNCATED" and _reasoning_is_unmanaged(
+                    connection.preset, connection.compatibility_profile
+                ):
+                    error.message = (
+                        "The server reached the output limit before it completed the prompt. If its model reasons before "
+                        "it answers, turn reasoning off on the server"
+                        + (", or reconnect with the server's context size in Known context, so that Writer can reserve "
+                           "tokens for it." if not runtime_plan.get("context_limit_known") else ".")
+                    )
                 raise
             except Exception as error:
                 raise ModelError(
@@ -912,6 +957,8 @@ class ApiProviderBackend:
                     "The API provider could not generate a prompt.",
                     {"provider": connection.preset, "reason": str(error)},
                 ) from error
+            finally:
+                self._reasoning_reserve_tokens = 0
 
 
 BACKEND = ApiProviderBackend()

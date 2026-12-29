@@ -48,7 +48,18 @@ Load a vision model in LM Studio, connect the Custom preset, and choose the mode
 
 For Ollama through the Custom OpenAI-compatible preset, use a base URL such as `http://192.168.1.25:11434/v1`. The `/v1` prefix is required for Ollama's OpenAI-compatible routes.
 
+For Basalt, use the `/v1` address that the server prints at startup, for example
+`http://127.0.0.1:8081/v1`. Enable **Endpoint accepts image_url inputs** if the server runs with vision, and enter its
+context size, for example `131072`, as **Known context**. The model list is optional when you enter an exact Model ID.
+
 For another Custom endpoint, enable **Endpoint accepts image_url inputs** only when the server and model really accept OpenAI-style image content. You can also provide a known context size. Loopback and private LAN IP addresses may use HTTP; public remote endpoints must use HTTPS.
+
+### Servers that reason before they answer
+
+Writer has no reasoning control for a generic Custom endpoint. A leading `<think>` block is removed from the answer.
+Reasoning tokens count against the output limit of a request, so Writer reserves up to 6,144 more tokens for them when the
+context size is known, from the model list or from **Known context**. If generation still stops at the output limit, turn
+reasoning off on the server.
 
 Custom is a transport contract, not a claim that every OpenAI-compatible server or model is supported.
 

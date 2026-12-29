@@ -6,6 +6,10 @@
 
 - Added optional **Auto VRAM** coordination between ComfyUI workflows and Writer-managed Direct GGUF or local Ollama models.
 
+### Fixes
+
+- Custom API endpoints whose model reasons before it answers no longer lose the prompt to the output limit when the context size is known, and a `<think>` block in the answer no longer enters the prompt.
+
 ## 0.4.3 - 2026-08-29
 
 ### Features
