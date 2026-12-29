@@ -1,3 +1,4 @@
+import { openBriefLibrary } from "./brief_library.js";
 import { app } from "/scripts/app.js";
 import { cancel, clearMedia, diagnoseGGUFRuntime, disconnectApiProvider, fetchComfyImageFile, freeComfyVram, generate, getApiProviderModels, getApiProviderPresets, getGuides, getModels, getOllamaStatus, getStatus, getSystemPrompt, materializeWorkflowImage, probeApiProvider, probeExternalServer, refine, removeMedia, reorderMedia, resampleMedia, unloadModel, uploadMedia } from "./api/h3studio.js";
 import { availableReferenceTags, comfyVramIsAlreadyEmpty, createSessionId, fileCountFromDataTransfer, insertReferenceAtCaret, isChoiceMenuInteraction, isGuideMenuInteraction, isRuntimeMenuInteraction, moveOntoTarget, replacementTargetForFileDrop, replaceEventListener, vramReleaseReachedTarget } from "./compat.js";
@@ -3643,6 +3644,7 @@ function createStudio() {
             <textarea spellcheck="true" maxlength="8000" data-video-brief>Use identity and wardrobe from Picture 1 and the slow lateral camera movement from Video 1. A solitary character waits at a rain-soaked tram stop at blue hour, notices an approaching light and turns into the wind. End on a quiet, unresolved look; keep the shot cinematic, realistic and restrained.</textarea>
             <small class="h3ps-char-count">0 / 8,000</small>
           </label>
+          <button type="button" class="h3ps-library-open" data-brief-library>Save / load briefs…</button>
           </div>
 
           <div class="h3ps-music-inputs" data-music-inputs hidden>
@@ -3995,6 +3997,7 @@ function createStudio() {
     studio.vramHandoff = event.target.checked;
     saveUserPreferences(localStorage, studio);
   });
+  root.querySelector("[data-brief-library]").onclick = () => openBriefLibrary(root.querySelector("[data-video-brief]"));
   const updateBriefCount = () => {
     updateBriefLayout();
     saveCurrentModeDraft();

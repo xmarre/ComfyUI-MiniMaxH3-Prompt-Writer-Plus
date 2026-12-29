@@ -112,3 +112,12 @@ export const reorderMedia = (sessionId, mode, assetIds) => post(
 export const getMediaManifest = (sessionId, mode) => request(
   `/media/manifest?session_id=${encodeURIComponent(sessionId)}&mode=${encodeURIComponent(mode)}`,
 );
+
+export const listBriefs = (params) => request(`/briefs?${new URLSearchParams(params)}`);
+export const getBrief = (id) => request(`/briefs/${encodeURIComponent(id)}`);
+export const saveBrief = (body, id) => post(id ? `/briefs/${encodeURIComponent(id)}` : "/briefs", body);
+export const deleteBrief = (id, revision) => request(`/briefs/${encodeURIComponent(id)}`, {
+  method: "DELETE",
+  headers: { "Content-Type": "application/json" },
+  body: JSON.stringify({ revision }),
+});

@@ -2835,3 +2835,54 @@ test("bound transformed workflow references preview the exact Writer-visible ass
     /binding\.state === "current" && binding\.asset\?\.preview_url/,
   );
 });
+
+test("brief library ignores late previews and only loads an explicit selection", async () => {
+  const script = await readFile(new URL("../web/brief_library.js", import.meta.url), "utf8");
+  const controls = new Map();
+  class Element {
+    children = [];
+    dataset = {};
+    value = "";
+    append(...items) { this.children.push(...items); }
+    replaceChildren() { this.children = []; }
+    setAttribute() {}
+    querySelector(selector) {
+      if (!controls.has(selector)) controls.set(selector, new Element());
+      return controls.get(selector);
+    }
+    querySelectorAll() { return []; }
+    showModal() {}
+    close() { this.onclose(); }
+    remove() {}
+    focus() {}
+    dispatchEvent(event) { this.event = event.type; }
+  }
+  const document = { body: new Element(), createElement: () => new Element() };
+  const editor = new Element();
+  editor.value = "[[original]]";
+  let resolveFirst, resolveReady;
+  const first = new Promise((resolve) => { resolveFirst = resolve; });
+  const ready = new Promise((resolve) => { resolveReady = resolve; });
+  const listBriefs = async () => {
+    setImmediate(resolveReady);
+    return { items: [{ id: "a" }, { id: "b" }], total: 2 };
+  };
+  const getBrief = (id) => id === "a" ? first : { id, name: "Second", creative_brief: "[[second]]" };
+  const make = new Function("document", "listBriefs", "getBrief", "confirm",
+    script.replace(/^import .*\n/, "").replace("export function", "return function"));
+  let confirmed = false;
+  make(document, listBriefs, getBrief, () => confirmed)(editor);
+  await ready;
+  const [a, b] = controls.get("[data-results]").children;
+  const pending = a.onclick();
+  await b.onclick();
+  resolveFirst({ id: "a", creative_brief: "stale" });
+  await pending;
+  assert.equal(controls.get("textarea").value, "[[second]]");
+  controls.get("[data-load]").onclick();
+  assert.equal(editor.value, "[[original]]");
+  confirmed = true;
+  controls.get("[data-load]").onclick();
+  assert.equal(editor.value, "[[second]]");
+  assert.equal(editor.event, "input");
+});

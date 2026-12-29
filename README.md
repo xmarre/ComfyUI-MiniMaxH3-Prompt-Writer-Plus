@@ -12,6 +12,12 @@ ComfyUI extension: **0.4.4** · [Download ZIP](https://github.com/duckyshell/Com
 
 Standalone for Windows: **0.1.3** · [Download ZIP](https://github.com/duckyshell/ComfyUI-MiniMaxH3-Prompt-Writer/releases/download/standalone-v0.1.3/H3-Prompt-Writer-Standalone-Windows-v0.1.3.zip) · [Setup guide](standalone/README.md)
 
+## Creative brief library
+
+In the ComfyUI video editor, open **Save / load briefs** under the Creative Brief field. Give the current text a unique name and choose **Save current as new**. Search by words in the name or text, sort by recent changes or name, and enter a page number to jump through large collections. Select a result to preview it. **Load** copies the text into the active draft. Editing the draft leaves the saved version unchanged until you choose **Overwrite with current**. Rename and delete act on the selected entry.
+
+The library lives in `h3studio/briefs.sqlite3` under the active ComfyUI user directory. Back it up with ComfyUI stopped. Saved briefs contain text only. Workflows carry no library data. Check reference numbers against the current media before generating. [Agent selection and HTTP API](docs/CREATIVE_BRIEFS.md)
+
 ## What's new in v0.4.4
 
 - Automatic VRAM management between Prompt Writer and ComfyUI for Direct GGUF and local Ollama.

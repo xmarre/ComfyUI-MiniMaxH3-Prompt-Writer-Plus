@@ -4,6 +4,7 @@
 
 ### Features
 
+- Added a searchable per-user Creative Brief library for video modes with paged previews, revision checks and stable IDs for API selection.
 - Added **Auto VRAM** support for local External llama.cpp servers, releasing idle ComfyUI workflow models before prompt generation while leaving the external server lifecycle untouched.
 - Added H3 Continuum as a separate video output target with native 1–16 chunk and 4–30 second controls (5–15 seconds recommended).
 - Added validated continuity planning followed by sequential chunk-local H3 prompt generation and canonical Continuum Timeline serialization with one shared sequence-wide H3 preamble.

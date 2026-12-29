@@ -217,6 +217,22 @@ class RouteStabilityTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(resolved, model)
         probe.assert_called_once_with("gemma4:test", host)
 
+    async def test_saved_brief_uses_normal_reference_validation(self):
+        for endpoint in (routes.assemble, routes.generate):
+            body = self.generation_body("placeholder")
+            del body["creative_brief"]
+            body.update(brief_id="a" * 32, brief_revision=2)
+            with (
+                patch.object(routes.briefs, "access", return_value={"creative_brief": "Use <Video 9>."}) as read,
+                patch.object(routes.STORE, "manifest", return_value=self.reference_manifest()),
+                patch.object(routes, "_resolve_model", new_callable=AsyncMock) as model,
+            ):
+                request = _Request(body=body)
+                response = await endpoint(request)
+                read.assert_awaited_once_with(request, "read", "a" * 32, {"revision": 2})
+                self.assertEqual(self.payload(response)["error"]["code"], "REFERENCE_NOT_FOUND")
+                model.assert_not_awaited()
+
     async def test_invalid_canonical_tag_stops_generate_before_provider_resolution_or_backend_calls(self):
         body = self.generation_body("Use <Video 9> for the camera motion.")
         with (
