@@ -95,11 +95,58 @@ WORKFLOW_SCALE_X_RESIZE_MODES = {"stretch", "crop", "pad"}
 # Pillow RGB uint8 Lanczos resize; reproducing it here does not require a GPU or
 # an unpinned torch interpolation implementation.
 WORKFLOW_SCALE_X_UPSCALE_METHODS = {"lanczos"}
+WORKFLOW_MEDIA_RESOLUTION_KIND = "image_conveyor_media_resolution"
+WORKFLOW_MEDIA_RESOLUTION_NODE_CLASS = "ImageConveyorMediaResolution"
+WORKFLOW_MEDIA_RESOLUTION_CONTRACT_SHA = "e59e2e7142f2b4185662664555f7f69119dcba0d"
+WORKFLOW_MEDIA_RESOLUTION_PLAN_VERSION = 1
+WORKFLOW_MEDIA_RESOLUTION_ALIGNMENT = 32
+
+
+def _normalize_media_resolution_plan(value: dict[str, Any]) -> dict[str, Any]:
+    expected = {
+        "kind": WORKFLOW_MEDIA_RESOLUTION_KIND,
+        "version": WORKFLOW_MEDIA_RESOLUTION_PLAN_VERSION,
+        "node_class": WORKFLOW_MEDIA_RESOLUTION_NODE_CLASS,
+    }
+    if set(value) != {*expected, "contract_sha", "megapixels", "limit_to_source"} or any(
+        value[name] != required for name, required in expected.items()
+    ):
+        raise MediaError("INVALID_WORKFLOW_MATERIALIZATION", "Media Resolution plan has an unsupported schema.")
+    if value["contract_sha"] != WORKFLOW_MEDIA_RESOLUTION_CONTRACT_SHA:
+        raise MediaError(
+            "WORKFLOW_MATERIALIZATION_CONTRACT_DRIFT",
+            "The Media Resolution contract differs from the reviewed implementation.",
+        )
+    megapixels = value["megapixels"]
+    if isinstance(megapixels, bool) or not isinstance(megapixels, (int, float)) or not 0.1 <= megapixels <= 16.0:
+        raise MediaError("INVALID_WORKFLOW_MATERIALIZATION", "Megapixels must be between 0.1 and 16.")
+    if not isinstance(value["limit_to_source"], bool):
+        raise MediaError("INVALID_WORKFLOW_MATERIALIZATION", "limit_to_source must be true or false.")
+    return {**value, "megapixels": float(megapixels)}
+
+
+def _media_resolution_native(image: Image.Image, plan: dict[str, Any]) -> Image.Image | None:
+    """The node's path without resampling, or None when it calls the scaler."""
+    alignment = WORKFLOW_MEDIA_RESOLUTION_ALIGNMENT
+    width, height = image.size
+    if not plan["limit_to_source"] or (
+        plan["megapixels"] < width * height / 1_000_000 and min(width, height) >= alignment
+    ):
+        return None
+    if min(width, height) < alignment:
+        return image
+    target_width = width - width % alignment
+    target_height = height - height % alignment
+    left = (width - target_width) // 2
+    top = (height - target_height) // 2
+    return image.crop((left, top, left + target_width, top + target_height))
 
 
 def normalize_workflow_materialization_plan(value: Any) -> dict[str, Any]:
     if not isinstance(value, dict):
         raise MediaError("INVALID_WORKFLOW_MATERIALIZATION", "Workflow image materialization plan must be an object.")
+    if value.get("kind") == WORKFLOW_MEDIA_RESOLUTION_KIND:
+        return _normalize_media_resolution_plan(value)
     required = {
         "kind",
         "version",
@@ -243,6 +290,27 @@ def materialize_workflow_image(source: Path, target: Path, raw_plan: Any) -> dic
             )
         image = ImageOps.exif_transpose(opened).convert("RGB")
 
+    if plan["kind"] == WORKFLOW_MEDIA_RESOLUTION_KIND:
+        output = _media_resolution_native(image, plan)
+        if output is None:
+            output = _scale_x_image(image, {
+                "megapixels": plan["megapixels"],
+                "multiple_of": WORKFLOW_MEDIA_RESOLUTION_ALIGNMENT,
+                "resize_mode": "crop",
+            })
+    else:
+        output = _scale_x_image(image, plan)
+
+    target.parent.mkdir(parents=True, exist_ok=True)
+    output.save(target, "PNG")
+    return {
+        "width": output.width,
+        "height": output.height,
+        "plan": plan,
+    }
+
+
+def _scale_x_image(image: Image.Image, plan: dict[str, Any]) -> Image.Image:
     geometry = _scale_x_geometry(image.width, image.height, plan)
     # BigStationW's reviewed Lanczos branch calls comfy.utils.lanczos. ComfyUI's
     # implementation converts the RGB tensor back to uint8 and calls Pillow
@@ -271,14 +339,7 @@ def materialize_workflow_image(source: Path, target: Path, raw_plan: Any) -> dic
         x2 = final_width - ((final_width % multiple_of) - x)
         y2 = final_height - ((final_height % multiple_of) - y)
         output = output.crop((x, y, x2, y2))
-
-    target.parent.mkdir(parents=True, exist_ok=True)
-    output.save(target, "PNG")
-    return {
-        "width": output.width,
-        "height": output.height,
-        "plan": plan,
-    }
+    return output
 
 
 class MediaStore:

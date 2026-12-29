@@ -423,6 +423,17 @@ const IMAGE_CONVEYOR_LAST_FRAME_PROPERTY = "image_conveyor_last_frame_enabled";
 const SCALE_IMAGE_TOTAL_PIXELS_X_NODE_CLASS = "ImageScaleToTotalPixelsX";
 const SCALE_IMAGE_TOTAL_PIXELS_X_CONTRACT_SHA = "79e831097bb7a76ade3a28359300e62332086c42";
 const SCALE_IMAGE_TOTAL_PIXELS_X_PLAN_VERSION = 1;
+const MEDIA_RESOLUTION_NODE_CLASS = "ImageConveyorMediaResolution";
+const MEDIA_RESOLUTION_CONTRACT_SHA = "e59e2e7142f2b4185662664555f7f69119dcba0d";
+const MEDIA_RESOLUTION_PLAN_VERSION = 1;
+const MEDIA_RESOLUTION_LABEL = "Media Resolution";
+// Output N of the node carries input N, resized; an absent input stays absent.
+const MEDIA_RESOLUTION_MEDIA = [
+  ...Array.from({ length: 8 }, (_, index) => `reference_image_${index + 1}`),
+  "first_frame",
+  "last_frame",
+  "reference_video_1",
+];
 
 function jsonObject(value) {
   if (typeof value !== "string" || !value.trim()) return null;
@@ -524,6 +535,32 @@ function imageConveyorOutputIsActive(connection) {
   return true;
 }
 
+function mediaResolutionSource(graph, connection) {
+  const name = MEDIA_RESOLUTION_MEDIA[Number(connection?.link?.origin_slot)];
+  const input = (connection?.source?.inputs || []).find((candidate) => candidate?.name === name);
+  if (!name || input?.link == null) return null;
+  const upstream = resolveSourceConnection(graph, input.link, input.type ?? "IMAGE");
+  return upstream ? { input, ...upstream } : null;
+}
+
+function upstreamImageConnection(graph, connection) {
+  const source = connection?.source;
+  if (nodeClassId(source) === MEDIA_RESOLUTION_NODE_CLASS) return mediaResolutionSource(graph, connection);
+
+  const outputType = connection?.output?.type ?? "IMAGE";
+  if (!slotTypesCompatible(outputType, "IMAGE")) return null;
+  const candidates = (source?.inputs || []).filter((input) => (
+    input?.link != null
+    && slotTypesCompatible(input.type, outputType)
+    && slotTypesCompatible(input.type, "IMAGE")
+  ));
+  if (candidates.length !== 1) return null;
+
+  const input = candidates[0];
+  const upstream = resolveSourceConnection(graph, input.link, input.type ?? outputType);
+  return upstream ? { input, ...upstream } : null;
+}
+
 function imageConveyorOriginForConnection(graph, connection, visited = new Set()) {
   const source = connection?.source;
   if (!source) return null;
@@ -534,24 +571,16 @@ function imageConveyorOriginForConnection(graph, connection, visited = new Set()
   if (visited.has(key)) return null;
   visited.add(key);
 
-  const outputType = connection?.output?.type ?? "IMAGE";
-  if (!slotTypesCompatible(outputType, "IMAGE")) return null;
-
-  const candidates = (source.inputs || []).filter((input) => (
-    input?.link != null
-    && slotTypesCompatible(input.type, outputType)
-    && slotTypesCompatible(input.type, "IMAGE")
-  ));
-  if (candidates.length !== 1) return null;
-
-  const input = candidates[0];
-  const upstream = resolveSourceConnection(graph, input.link, input.type ?? outputType);
-  if (!upstream) return null;
-  return imageConveyorOriginForConnection(graph, { input, ...upstream }, visited);
+  return imageConveyorOriginForConnection(graph, upstreamImageConnection(graph, connection), visited);
 }
 
 function connectionIsEffectivelyActive(graph, connection) {
   if (!connection) return false;
+  const visited = new Set();
+  for (let current = connection; current && !visited.has(current.link); current = upstreamImageConnection(graph, current)) {
+    visited.add(current.link);
+    if (nodeClassId(current.source) === MEDIA_RESOLUTION_NODE_CLASS && !mediaResolutionSource(graph, current)) return false;
+  }
   const conveyorOrigin = imageConveyorOriginForConnection(graph, connection);
   return conveyorOrigin ? imageConveyorOutputIsActive(conveyorOrigin) : true;
 }
@@ -813,8 +842,75 @@ function scaleImageToTotalPixelsXWorkflowMedia(graph, connection) {
   };
 }
 
+function mediaResolutionPlan(node, name) {
+  const universal = widget(node, "use_universal")?.value;
+  const limitToSource = widget(node, "limit_to_source")?.value;
+  const parameter = universal === true ? "universal_megapixels" : `${name}_mp`;
+  const linked = (node?.inputs || []).some((input) => (
+    ["use_universal", "limit_to_source", parameter].includes(input?.name) && input?.link != null
+  ));
+  if (linked) return { supported: false, reason: "dynamic_transform_parameters" };
+  const megapixels = Number(widget(node, parameter)?.value);
+  if (
+    typeof universal !== "boolean"
+    || typeof limitToSource !== "boolean"
+    || !Number.isFinite(megapixels)
+    || megapixels < 0.1
+    || megapixels > 16
+  ) {
+    return { supported: false, reason: "unsupported_transform_configuration" };
+  }
+  return {
+    supported: true,
+    plan: {
+      kind: "image_conveyor_media_resolution",
+      version: MEDIA_RESOLUTION_PLAN_VERSION,
+      node_class: MEDIA_RESOLUTION_NODE_CLASS,
+      contract_sha: MEDIA_RESOLUTION_CONTRACT_SHA,
+      megapixels,
+      limit_to_source: limitToSource,
+    },
+  };
+}
+
+function mediaResolutionWorkflowMedia(graph, connection) {
+  const node = connection?.source;
+  if (nodeClassId(node) !== MEDIA_RESOLUTION_NODE_CLASS) return null;
+  const unavailable = (reason, label = "") => ({
+    importable: false,
+    reason,
+    source_kind: "image_conveyor_media_resolution",
+    source_label: label ? `${label} → ${MEDIA_RESOLUTION_LABEL}` : MEDIA_RESOLUTION_LABEL,
+  });
+
+  const upstream = mediaResolutionSource(graph, connection);
+  if (!upstream) return unavailable("missing_transform_source");
+  const source = directStableWorkflowImageMedia(graph, upstream);
+  if (!source?.importable || !source.file || !source.source_identity) {
+    const dynamic = ["dynamic_queue_group", "queue_driven_output"].includes(source?.reason);
+    return unavailable(dynamic ? source.reason : "unsupported_transform_source", source?.source_label);
+  }
+  const planState = mediaResolutionPlan(node, MEDIA_RESOLUTION_MEDIA[Number(connection.link.origin_slot)]);
+  if (!planState.supported) return unavailable(planState.reason, source.source_label);
+
+  return {
+    ...source,
+    source_kind: "image_conveyor_media_resolution",
+    source_label: `${source.source_label} → ${MEDIA_RESOLUTION_LABEL}`,
+    source_identity: `workflow-materialized-v1:${opaqueStateFingerprint(JSON.stringify([
+      source.source_identity,
+      planState.plan,
+    ]))}`,
+    materialization_plan: planState.plan,
+  };
+}
+
+function materializedWorkflowMedia(graph, connection) {
+  return scaleImageToTotalPixelsXWorkflowMedia(graph, connection) || mediaResolutionWorkflowMedia(graph, connection);
+}
+
 function workflowImageMediaDescriptor(graph, connection) {
-  const materialized = scaleImageToTotalPixelsXWorkflowMedia(graph, connection);
+  const materialized = materializedWorkflowMedia(graph, connection);
   if (materialized) return materialized;
   const conveyor = imageConveyorWorkflowMedia(graph, connection);
   if (conveyor) return conveyor;
@@ -829,7 +925,7 @@ function workflowImageMediaDescriptor(graph, connection) {
 }
 
 function workflowSourceIdentityDescriptor(graph, connection) {
-  const materialized = scaleImageToTotalPixelsXWorkflowMedia(graph, connection);
+  const materialized = materializedWorkflowMedia(graph, connection);
   if (materialized?.source_identity) return { source_identity: materialized.source_identity };
   const conveyor = imageConveyorSourceIdentityDescriptor(graph, connection);
   if (conveyor.source_identity) return conveyor;

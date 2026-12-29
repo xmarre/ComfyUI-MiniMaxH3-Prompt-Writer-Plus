@@ -76,6 +76,56 @@ class WorkflowMaterializationTests(unittest.TestCase):
             normalize_workflow_materialization_plan(self.plan(upscale_method="bicubic"))
         self.assertEqual(raised.exception.code, "WORKFLOW_MATERIALIZATION_UNSUPPORTED")
 
+    @staticmethod
+    def router_plan(**overrides):
+        return {
+            "kind": "image_conveyor_media_resolution",
+            "version": 1,
+            "node_class": "ImageConveyorMediaResolution",
+            "contract_sha": "e59e2e7142f2b4185662664555f7f69119dcba0d",
+            "megapixels": 0.7,
+            "limit_to_source": True,
+            **overrides,
+        }
+
+    def materialize(self, image, plan):
+        with tempfile.TemporaryDirectory() as directory:
+            source, target = Path(directory) / "source.png", Path(directory) / "target.png"
+            image.save(source)
+            materialize_workflow_image(source, target, plan)
+            with Image.open(target) as opened:
+                return opened.convert("RGB")
+
+    def test_media_resolution_keeps_native_pixels_or_uses_the_scaler(self):
+        def noise(*size):
+            return Image.effect_noise(size, 90).convert("RGB")
+
+        small, large, tiny = noise(650, 490), noise(1600, 1200), noise(300, 20)
+        cases = [
+            (small, {}, small.crop((5, 5, 645, 485))),
+            (tiny, {}, tiny),
+            (large, {}, self.materialize(large, self.plan())),
+            (small, {"limit_to_source": False}, self.materialize(small, self.plan())),
+        ]
+        for image, overrides, expected in cases:
+            with self.subTest(size=image.size, **overrides):
+                actual = self.materialize(image, self.router_plan(**overrides))
+                self.assertEqual(actual.size, expected.size)
+                self.assertIsNone(ImageChops.difference(actual, expected).getbbox())
+
+    def test_media_resolution_plan_is_pinned(self):
+        for overrides, code in (
+            ({"contract_sha": "changed"}, "WORKFLOW_MATERIALIZATION_CONTRACT_DRIFT"),
+            ({"megapixels": 0.05}, "INVALID_WORKFLOW_MATERIALIZATION"),
+            ({"megapixels": float("nan")}, "INVALID_WORKFLOW_MATERIALIZATION"),
+            ({"megapixels": True}, "INVALID_WORKFLOW_MATERIALIZATION"),
+            ({"limit_to_source": 1}, "INVALID_WORKFLOW_MATERIALIZATION"),
+            ({"extra": 1}, "INVALID_WORKFLOW_MATERIALIZATION"),
+        ):
+            with self.subTest(**overrides), self.assertRaises(MediaError) as raised:
+                normalize_workflow_materialization_plan(self.router_plan(**overrides))
+            self.assertEqual(raised.exception.code, code)
+
 
 if __name__ == "__main__":
     unittest.main()

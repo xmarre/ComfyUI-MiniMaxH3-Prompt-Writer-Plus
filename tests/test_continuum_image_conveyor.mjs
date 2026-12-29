@@ -545,3 +545,86 @@ test("unreadable Image Conveyor state fails closed instead of inventing public i
     /no readable state_json/,
   );
 });
+
+const ROUTED = [...Array.from({ length: 8 }, (_, index) => `reference_image_${index + 1}`), "first_frame", "last_frame", "reference_video_1"];
+
+function mediaResolutionNode(widgets = {}) {
+  const values = {
+    use_universal: false,
+    universal_megapixels: 0.7,
+    ...Object.fromEntries(ROUTED.map((name) => [`${name}_mp`, 0.7])),
+    limit_to_source: true,
+    ...widgets,
+  };
+  return {
+    id: 70,
+    type: "ImageConveyorMediaResolution",
+    inputs: [
+      ...ROUTED.map((name) => ({ name, type: "IMAGE", link: null })),
+      ...Object.keys(values).map((name) => ({ name, type: "FLOAT", link: null })),
+    ],
+    outputs: ROUTED.map((name) => ({ name, type: "IMAGE", links: [] })),
+    widgets: Object.entries(values).map(([name, value]) => ({ name, value })),
+  };
+}
+
+function routedGraph({ connectAll = true, referenceSlots, widgets } = {}) {
+  const sampler = samplerNode();
+  const conveyor = conveyorNode({
+    referenceSlots: referenceSlots || [ref("one"), null, ref("three"), ref("four"), ...Array(4).fill(null)],
+    properties: { image_conveyor_reference_enabled: [true, true, true, false, true, true, true, true] },
+  });
+  const router = mediaResolutionNode(widgets);
+  const built = graphWith([sampler, conveyor, router]);
+  if (connectAll) {
+    for (let index = 0; index < 8; index += 1) built.connect(conveyor, 6 + index, router, `reference_image_${index + 1}`);
+    built.connect(conveyor, 0, router, "first_frame");
+    built.connect(conveyor, 14, router, "last_frame");
+  }
+  ROUTED.forEach((name, slot) => built.connect(router, slot, sampler, name));
+  return { ...built, sampler, conveyor, router };
+}
+
+test("Media Resolution keeps the slot state of Image Conveyor and materializes its references", () => {
+  const { app, sampler, router } = routedGraph({ widgets: { reference_image_3_mp: 1.2 } });
+  const { candidates, inventory } = discoverContinuumWorkflowImageMedia(app, sampler);
+  assert.deepEqual(
+    candidates.map((item) => [item.label, item.input_name, item.importable, item.reason]),
+    [
+      ["<Picture 1>", "reference_image_1", true, undefined],
+      ["<Picture 2>", "reference_image_3", true, undefined],
+      ["First Frame", "first_frame", false, "queue_driven_output"],
+      ["Last Frame", "last_frame", false, "queue_driven_output"],
+    ],
+  );
+  assert.equal(inventory.items.some((item) => item.input_name === "reference_video_1"), false);
+  assert.deepEqual(candidates.slice(0, 2).map((item) => item.file.filename), ["one.png", "three.png"]);
+  assert.deepEqual(candidates[1].materialization_plan, {
+    kind: "image_conveyor_media_resolution",
+    version: 1,
+    node_class: "ImageConveyorMediaResolution",
+    contract_sha: "e59e2e7142f2b4185662664555f7f69119dcba0d",
+    megapixels: 1.2,
+    limit_to_source: true,
+  });
+
+  router.widgets.find((entry) => entry.name === "use_universal").value = true;
+  const universal = discoverContinuumWorkflowImageMedia(app, sampler).candidates;
+  assert.equal(universal[1].materialization_plan.megapixels, 0.7);
+  assert.notEqual(universal[1].source_identity, candidates[1].source_identity);
+  assert.equal(universal[0].source_identity, candidates[0].source_identity);
+});
+
+test("Media Resolution without a source gives no input and connected values fail closed", () => {
+  const empty = routedGraph({ connectAll: false });
+  assert.equal(discoverContinuumReferenceInventory(empty.app, empty.sampler).items.length, 0);
+
+  const { app, sampler, router } = routedGraph();
+  router.inputs.find((entry) => entry.name === "reference_image_1_mp").link = 999;
+  router.inputs.find((entry) => entry.name === "universal_megapixels").link = 998;
+  const candidates = discoverContinuumWorkflowImageMedia(app, sampler).candidates;
+  assert.equal(candidates[0].reason, "dynamic_transform_parameters");
+  assert.equal(candidates[1].importable, true);
+  router.widgets.find((entry) => entry.name === "limit_to_source").value = undefined;
+  assert.equal(discoverContinuumWorkflowImageMedia(app, sampler).candidates[1].reason, "unsupported_transform_configuration");
+});
