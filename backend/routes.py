@@ -1,6 +1,8 @@
 from __future__ import annotations
 
 import asyncio
+import contextvars
+import functools
 import shutil
 import threading
 import time
@@ -42,6 +44,8 @@ STATE: dict[str, Any] = {
     "pending_unload_endpoint": None,
     "media_mutation_active": False,
 }
+DISCONNECT_POLL_SECONDS = 1.0
+CLAIMED_REQUEST_IDS: contextvars.ContextVar[list[str]] = contextvars.ContextVar("h3_claimed_request_ids")
 STATE_LOCK = threading.RLock()
 
 BACKENDS = {
@@ -173,7 +177,51 @@ def _claim_generation_request() -> str | None:
             "pending_unload_model_id": None,
             "pending_unload_endpoint": None,
         })
+    CLAIMED_REQUEST_IDS.get([]).append(request_id)
     return request_id
+
+
+def _cancel_active_request(request_ids: list[str] | None = None) -> dict[str, Any]:
+    """Cancel the active request, or only one of ``request_ids`` when they are given."""
+    with STATE_LOCK:
+        active = STATE["active_request_id"]
+        if active is None or (request_ids is not None and active not in request_ids):
+            return {"cancelled": False, "reason": "idle"}
+        STATE["phase"] = "cancelling"
+        STATE["cancel_requested"] = True
+        family = STATE.get("selected_model_family")
+    if family is None:
+        return {"cancelled": True, "pending": True}
+    return {"cancelled": BACKENDS.get(family, GGUF_BACKEND).cancel(), "pending": False}
+
+
+def _client_disconnected(request: Any) -> bool:
+    transport = getattr(request, "transport", False)
+    return transport is None or (transport is not False and transport.is_closing())
+
+
+def _cancel_when_client_disconnects(handler: Callable[..., Any]) -> Callable[..., Any]:
+    """Stop the model when nobody can receive the answer: aiohttp lets the handler run on after a disconnect."""
+    @functools.wraps(handler)
+    async def wrapped(request: web.Request) -> web.Response:
+        claimed: list[str] = []
+        token = CLAIMED_REQUEST_IDS.set(claimed)
+
+        async def watch() -> None:
+            while True:
+                await asyncio.sleep(DISCONNECT_POLL_SECONDS)
+                # Repeated, because a backend clears its cancel event when a call starts.
+                if _client_disconnected(request):
+                    _cancel_active_request(claimed)
+
+        watcher = asyncio.create_task(watch())
+        try:
+            return await handler(request)
+        finally:
+            watcher.cancel()
+            CLAIMED_REQUEST_IDS.reset(token)
+
+    return wrapped
 
 
 def _set_active_model(request_id: str, model: dict[str, Any]) -> tuple[bool, str | None, str | None, str | None]:
@@ -646,6 +694,7 @@ async def assemble(request: web.Request) -> web.Response:
 
 
 @routes.post(f"{ROUTE_PREFIX}/generate")
+@_cancel_when_client_disconnects
 async def generate(request: web.Request) -> web.Response:
     body = await _json_body(request)
     if body is None:
@@ -767,16 +816,7 @@ async def generate(request: web.Request) -> web.Response:
 
 @routes.post(f"{ROUTE_PREFIX}/cancel")
 async def cancel(_request: web.Request) -> web.Response:
-    with STATE_LOCK:
-        if STATE["active_request_id"] is None:
-            return web.json_response({"cancelled": False, "reason": "idle"})
-        STATE["phase"] = "cancelling"
-        STATE["cancel_requested"] = True
-        family = STATE.get("selected_model_family")
-    if family is None:
-        return web.json_response({"cancelled": True, "pending": True})
-    backend = BACKENDS.get(family, GGUF_BACKEND)
-    return web.json_response({"cancelled": backend.cancel(), "pending": False})
+    return web.json_response(_cancel_active_request())
 
 
 @routes.post(f"{ROUTE_PREFIX}/unload")
@@ -837,6 +877,7 @@ async def unload(request: web.Request) -> web.Response:
 
 
 @routes.post(f"{ROUTE_PREFIX}/refine")
+@_cancel_when_client_disconnects
 async def refine(request: web.Request) -> web.Response:
     body = await _json_body(request)
     if body is None:

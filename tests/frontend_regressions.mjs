@@ -1276,3 +1276,19 @@ test("prompt refinement keeps actions above a vertically resizable editor", () =
   assert.doesNotMatch(mainSource, /refine_height|refineHeight/);
   assert.match(stylesSource, /\.h3ps-refine\[data-refine-panel\] textarea \{[^}]*min-height: 72px;[^}]*resize: vertical;/);
 });
+
+test("Writer requests opt out of the default request limit of the ComfyUI frontend", async () => {
+  const requests = [];
+  globalThis.h3TestApi = { fetchApi: async (path, options) => { requests.push([path, options]); return new Response("{}"); } };
+  const apiSource = (await readFile(new URL("../web/api/h3studio.js", import.meta.url), "utf8"))
+    .replace(/import \{ api \}.*\n/, "const api = globalThis.h3TestApi;\n")
+    .replace(/import \{ readApiResponse \}.*\n/, "const readApiResponse = (response) => response.json();\n");
+  const client = await import(`data:text/javascript;base64,${Buffer.from(apiSource).toString("base64")}`);
+  delete globalThis.h3TestApi;
+  await client.generate({ mode: "T2VA" });
+  await client.refine({});
+  await client.getStatus();
+  assert.deepEqual(requests.map(([, options]) => options.timeoutMs), [null, null, null]);
+  assert.equal(requests[0][1].method, "POST");
+  assert.equal(requests[0][1].body, '{"mode":"T2VA"}');
+});

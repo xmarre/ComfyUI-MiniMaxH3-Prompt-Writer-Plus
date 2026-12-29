@@ -4,7 +4,9 @@ import { readApiResponse } from "./response.js";
 const PREFIX = "/h3studio";
 
 async function request(path, options) {
-  const response = await api.fetchApi(`${PREFIX}${path}`, options);
+  // ComfyUI frontends with a default request limit end a request after 60 seconds.
+  // Generation takes longer, and the backend has its own limits. Other versions ignore the option.
+  const response = await api.fetchApi(`${PREFIX}${path}`, { ...options, timeoutMs: null });
   return readApiResponse(response);
 }
 

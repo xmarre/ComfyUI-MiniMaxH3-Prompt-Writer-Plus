@@ -4,6 +4,7 @@ import http.client
 import ipaddress
 import json
 import re
+import socket
 import threading
 from dataclasses import dataclass, field
 from typing import Any, Callable
@@ -235,6 +236,7 @@ class ApiProviderBackend:
         self.cancel_event = threading.Event()
         self.lock = threading.RLock()
         self._connection: http.client.HTTPConnection | None = None
+        self._socket: socket.socket | None = None
         self._connection_lock = threading.Lock()
         self._connections: dict[str, ApiConnection] = {}
         self._connections_lock = threading.RLock()
@@ -272,6 +274,13 @@ class ApiProviderBackend:
         self.cancel_event.set()
         with self._connection_lock:
             connection = self._connection
+            stream_socket = self._socket
+        if stream_socket is not None:
+            # close() alone leaves the socket open while another thread waits for data on it.
+            try:
+                stream_socket.shutdown(socket.SHUT_RDWR)
+            except OSError:
+                pass
         if connection is not None:
             try:
                 connection.close()
@@ -783,6 +792,10 @@ class ApiProviderBackend:
                 body=body,
                 headers=self._headers(connection, "text/event-stream"),
             )
+            with self._connection_lock:
+                self._socket = getattr(http_connection, "sock", None)
+            if self.cancel_event.is_set():
+                raise ModelError("GENERATION_CANCELLED", "Generation was cancelled.")
             response = http_connection.getresponse()
             response_headers = {key.lower(): value for key, value in response.getheaders()}
             request_id = response_headers.get("x-request-id") or response_headers.get("x-openrouter-request-id")
@@ -798,6 +811,8 @@ class ApiProviderBackend:
                     raise ModelError("GENERATION_CANCELLED", "Generation was cancelled.")
                 line = response.readline()
                 if not line:
+                    if self.cancel_event.is_set():
+                        raise ModelError("GENERATION_CANCELLED", "Generation was cancelled.")
                     break
                 decoded = line.decode("utf-8", errors="replace").strip()
                 if not decoded or decoded.startswith(":") or not decoded.startswith("data:"):
@@ -855,6 +870,7 @@ class ApiProviderBackend:
             with self._connection_lock:
                 if self._connection is http_connection:
                     self._connection = None
+                    self._socket = None
             http_connection.close()
         content = "".join(content_parts)
         if not usage:

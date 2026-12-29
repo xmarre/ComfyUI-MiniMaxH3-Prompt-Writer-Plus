@@ -8,6 +8,8 @@
 
 ### Fixes
 
+- Generation and refinement no longer stop after 60 seconds with `Fetch timeout` in ComfyUI frontends that limit extension requests.
+- When the browser page closes or loses its connection, the running generation is cancelled. A cancelled API provider request now closes its connection at once, also while the server sends no data.
 - Custom API endpoints whose model reasons before it answers no longer lose the prompt to the output limit when the context size is known, and a `<think>` block in the answer no longer enters the prompt.
 
 ## 0.4.3 - 2026-08-29
