@@ -1,11 +1,11 @@
 from __future__ import annotations
 
 import asyncio
-import contextvars
-import functools
 import shutil
 import threading
 import time
+from contextvars import ContextVar
+from functools import wraps
 from pathlib import Path
 from typing import Any, Callable
 from uuid import uuid4
@@ -44,8 +44,6 @@ STATE: dict[str, Any] = {
     "pending_unload_endpoint": None,
     "media_mutation_active": False,
 }
-DISCONNECT_POLL_SECONDS = 1.0
-CLAIMED_REQUEST_IDS: contextvars.ContextVar[list[str]] = contextvars.ContextVar("h3_claimed_request_ids")
 STATE_LOCK = threading.RLock()
 
 BACKENDS = {
@@ -161,6 +159,10 @@ async def _cleanup_expired_state(*, now: float | None = None) -> None:
         _release_media_mutation()
 
 
+DISCONNECT_POLL_SECONDS = 1.0
+CLAIMED_REQUEST_IDS: ContextVar[list[str]] = ContextVar("h3_claimed_request_ids")
+
+
 def _claim_generation_request() -> str | None:
     request_id = str(uuid4())
     with STATE_LOCK:
@@ -202,7 +204,7 @@ def _client_disconnected(request: Any) -> bool:
 
 def _cancel_when_client_disconnects(handler: Callable[..., Any]) -> Callable[..., Any]:
     """Stop the model when nobody can receive the answer: aiohttp lets the handler run on after a disconnect."""
-    @functools.wraps(handler)
+    @wraps(handler)
     async def wrapped(request: web.Request) -> web.Response:
         claimed: list[str] = []
         token = CLAIMED_REQUEST_IDS.set(claimed)
