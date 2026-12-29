@@ -10,15 +10,21 @@ H3 Prompt Writer is a prompt-writing workspace for MiniMax H3 inside ComfyUI. St
 
 It is a ComfyUI UI extension, not a workflow node. It writes prompt text for your existing H3 workflow. It does not run MiniMax H3, change the graph, or queue a video.
 
-ComfyUI extension: **0.4.4** · [Download ZIP](https://github.com/duckyshell/ComfyUI-MiniMaxH3-Prompt-Writer/releases/download/v0.4.4/H3-Prompt-Writer-ComfyUI-v0.4.4.zip) · [Installation](docs/INSTALLATION.md)
+**ComfyUI extension v0.5.0** · [Download ZIP](https://github.com/xmarre/ComfyUI-MiniMaxH3-Prompt-Writer-Plus/releases/download/v0.5.0/ComfyUI-MiniMaxH3-Prompt-Writer-Plus-v0.5.0.zip) · [Release notes](RELEASE_NOTES.md) · [Installation](docs/INSTALLATION.md)
 
-Standalone for Windows: **0.1.3** · [Download ZIP](https://github.com/duckyshell/ComfyUI-MiniMaxH3-Prompt-Writer/releases/download/standalone-v0.1.3/H3-Prompt-Writer-Standalone-Windows-v0.1.3.zip) · [Setup guide](standalone/README.md)
+Upstream standalone for Windows: **0.1.3** · [Download ZIP](https://github.com/duckyshell/ComfyUI-MiniMaxH3-Prompt-Writer/releases/download/standalone-v0.1.3/H3-Prompt-Writer-Standalone-Windows-v0.1.3.zip) · [Setup guide](standalone/README.md)
 
 ## Creative brief library
 
 In the ComfyUI video editor, open **Save / load briefs** under the Creative Brief field. Give the current text a unique name and choose **Save current as new**. Search by words in the name or text, sort by recent changes or name, and enter a page number to jump through large collections. Select a result to preview it. **Load** copies the text into the active draft. Editing the draft leaves the saved version unchanged until you choose **Overwrite with current**. Rename and delete act on the selected entry.
 
 The library lives in `h3studio/briefs.sqlite3` under the active ComfyUI user directory. Back it up with ComfyUI stopped. Saved briefs contain text only. Workflows carry no library data. Check reference numbers against the current media before generating. [Agent selection and HTTP API](docs/CREATIVE_BRIEFS.md)
+
+## What's new in v0.5.0
+
+- Author and refine H3 Continuum sequences with managed State Manager handoff and Image Conveyor references.
+- Save and search creative briefs, or select a specific revision through the API.
+- Use structured scene analysis and longer Custom provider reasoning requests.
 
 ## What's new in v0.4.4
 
@@ -83,7 +89,7 @@ Not sure? Start with [Ollama](docs/OLLAMA.md). The [provider guide](docs/PROVIDE
 
 ## Quick start
 
-1. Install **MiniMax H3 Prompt Writer** from ComfyUI Manager and restart ComfyUI.
+1. Install **MiniMax H3 Prompt Writer Plus** by **xmarre** from ComfyUI Manager and restart ComfyUI.
 2. Open the floating **H3 Prompt Writer** button or use **Extensions > H3 Prompt Writer**. No graph node will appear.
 3. Open **Settings** and choose a provider. For the recommended local setup and an 8 GB starting tier, install [Ollama](https://ollama.com/download), open the app, and run:
 

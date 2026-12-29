@@ -6,26 +6,28 @@ This page installs the ComfyUI extension. For the separate Windows application, 
 
 ## Install the extension
 
+Keep only one active installation of H3 Prompt Writer. Plus and upstream register the same ComfyUI routes.
+
 ### ComfyUI Manager
 
-Find **MiniMax H3 Prompt Writer** in ComfyUI Manager, install it, and restart ComfyUI.
+Find **MiniMax H3 Prompt Writer Plus** by **xmarre** in ComfyUI Manager, install it, and restart ComfyUI.
 
 ### Git
 
 Open a terminal in `ComfyUI/custom_nodes` and run:
 
 ```powershell
-git clone https://github.com/xmarre/ComfyUI-MiniMaxH3-Prompt-Writer-Plus.git ComfyUI-MiniMaxH3-Prompt-Writer
+git clone https://github.com/xmarre/ComfyUI-MiniMaxH3-Prompt-Writer-Plus.git ComfyUI-MiniMaxH3-Prompt-Writer-Plus
 ```
 
 ### ZIP
 
-For manual ZIP installation, use the clearly named `H3-Prompt-Writer-ComfyUI-vX.Y.Z.zip` asset linked from the repository README. Do not use the Standalone Windows ZIP.
+For manual ZIP installation, use the clearly named `ComfyUI-MiniMaxH3-Prompt-Writer-Plus-vX.Y.Z.zip` asset linked from the repository README. Do not use the Standalone Windows ZIP.
 
 Extract the archive under `ComfyUI/custom_nodes`. The final path should be:
 
 ```text
-ComfyUI/custom_nodes/ComfyUI-MiniMaxH3-Prompt-Writer/
+ComfyUI/custom_nodes/ComfyUI-MiniMaxH3-Prompt-Writer-Plus/
 ```
 
 The base extension has no additional Python dependencies. Provider-specific software is installed separately.

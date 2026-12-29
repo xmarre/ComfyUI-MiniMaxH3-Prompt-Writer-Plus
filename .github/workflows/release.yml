@@ -1,0 +1,68 @@
+name: release
+on:
+  workflow_run:
+    workflows: [tests]
+    types: [completed]
+
+permissions:
+  contents: read
+
+concurrency:
+  group: release-${{ github.repository }}
+  cancel-in-progress: false
+
+jobs:
+  release:
+    if: >-
+      github.repository == 'xmarre/ComfyUI-MiniMaxH3-Prompt-Writer-Plus' &&
+      github.event.workflow_run.head_repository.full_name == github.repository &&
+      github.event.workflow_run.head_branch == 'main' &&
+      github.event.workflow_run.event == 'push' &&
+      github.event.workflow_run.conclusion == 'success'
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    outputs:
+      tag: ${{ steps.publish.outputs.tag }}
+    env:
+      TESTED_SHA: ${{ github.event.workflow_run.head_sha }}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ env.TESTED_SHA }}
+          persist-credentials: false
+      - name: Validate metadata and package the extension
+        run: python3 scripts/release.py
+      - name: Publish the tested main revision
+        id: publish
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          tag="$(cat dist/tag)"
+          test "$(git rev-parse HEAD)" = "$TESTED_SHA"
+          if [[ "$(gh api "repos/$GITHUB_REPOSITORY/commits/main" --jq .sha)" != "$TESTED_SHA" ]]; then
+            echo "A newer revision has reached main."
+            exit 0
+          fi
+          if gh release view "$tag" >/dev/null 2>&1; then
+            echo "Release $tag already exists. Preserving its tag and assets."
+            exit 0
+          fi
+          if gh api "repos/$GITHUB_REPOSITORY/git/ref/tags/$tag" >/dev/null 2>&1; then
+            echo "::error::Existing tag without a release. Inspect before retrying."
+            exit 1
+          fi
+          gh release create "$tag" dist/*.zip dist/SHA256SUMS \
+            --target "$TESTED_SHA" --title "MiniMax H3 Prompt Writer Plus $tag" \
+            --notes-file dist/notes.md
+          echo "tag=$tag" >> "$GITHUB_OUTPUT"
+
+  registry:
+    needs: release
+    if: needs.release.outputs.tag != ''
+    uses: ./.github/workflows/publish.yml
+    with:
+      release_tag: ${{ needs.release.outputs.tag }}
+    secrets:
+      REGISTRY_ACCESS_TOKEN: ${{ secrets.REGISTRY_ACCESS_TOKEN }}
