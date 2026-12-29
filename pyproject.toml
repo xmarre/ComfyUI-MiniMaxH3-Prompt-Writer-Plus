@@ -1,6 +1,6 @@
 [project]
-name = "MiniMaxH3-Prompt-Writer"
-version = "0.4.3"
+name = "comfyui-minimaxh3-prompt-writer-plus"
+version = "0.5.0"
 description = "A multimodal MiniMax H3 prompt-writing extension for ComfyUI with local and API providers."
 license = { file = "LICENSE" }
 requires-python = ">=3.10"
@@ -15,6 +15,6 @@ Documentation = "https://github.com/xmarre/ComfyUI-MiniMaxH3-Prompt-Writer-Plus#
 "Bug Tracker" = "https://github.com/xmarre/ComfyUI-MiniMaxH3-Prompt-Writer-Plus/issues"
 
 [tool.comfy]
-PublisherId = "duckyshell"
-DisplayName = "H3 Prompt Writer"
+PublisherId = "xmarre"
+DisplayName = "MiniMax H3 Prompt Writer Plus"
 Icon = "https://raw.githubusercontent.com/xmarre/ComfyUI-MiniMaxH3-Prompt-Writer-Plus/main/web/assets/h3-prompt-writer-launcher.svg"

@@ -4,6 +4,7 @@ import http.client
 import ipaddress
 import json
 import re
+import socket
 import threading
 from dataclasses import dataclass, field
 from typing import Any, Callable
@@ -19,6 +20,7 @@ from ..context import (
     estimate_text_tokens,
     non_thinking_output_tokens,
 )
+from ..continuum_schema import continuum_plan_json_schema
 from ..h3_pipeline import run_h3_pipeline, validate_media_capabilities
 from ..version import VERSION
 from .contract import ModelError
@@ -139,6 +141,22 @@ def normalize_api_base_url(preset: str, value: str | None = None) -> str:
     return f"{parsed.scheme}://{authority}{path}"
 
 
+def _reasoning_is_unmanaged(preset: str, compatibility_profile: str) -> bool:
+    """True when Writer can neither switch off a server's reasoning nor learn whether it reasons."""
+    return preset == "custom" and compatibility_profile == "generic"
+
+
+def _without_embedded_reasoning(content: str) -> str:
+    """Drop a reasoning block that a server left in ``content``.
+
+    Some chat templates open the block inside the prompt, so only the closing tag reaches the client.
+    """
+    _reasoning, closing_tag, final = content.partition("</think>")
+    if closing_tag:
+        return final.lstrip()
+    return "" if content.lstrip().startswith("<think>") else content
+
+
 def _api_path(base_url: str, suffix: str) -> str:
     path = urlsplit(base_url).path.rstrip("/")
     return f"{path}/{suffix.lstrip('/')}" or "/"
@@ -158,6 +176,55 @@ class ApiConnection:
     connection_verified: bool = False
 
 
+def _uses_lm_studio_continuum_structured_output(
+    *,
+    preset: str,
+    compatibility_profile: str,
+    assembled: dict[str, Any],
+) -> bool:
+    request_input = assembled.get("input", {})
+    return (
+        preset == "custom"
+        and compatibility_profile == "lm_studio"
+        and request_input.get("generation_target") == "continuum"
+        and request_input.get("continuum_stage") in {"plan", "plan_repair"}
+    )
+
+
+def _lm_studio_continuum_response_format(
+    connection: ApiConnection,
+    assembled: dict[str, Any],
+) -> dict[str, Any] | None:
+    if not _uses_lm_studio_continuum_structured_output(
+        preset=connection.preset,
+        compatibility_profile=connection.compatibility_profile,
+        assembled=assembled,
+    ):
+        return None
+    request_input = assembled.get("input", {})
+    settings = request_input.get("continuum")
+    if not isinstance(settings, dict):
+        raise ModelError(
+            "INVALID_CONTINUUM_SETTINGS",
+            "Continuum planner structured output requires validated Continuum settings.",
+        )
+    try:
+        schema = continuum_plan_json_schema(settings)
+    except ValueError as error:
+        raise ModelError(
+            "INVALID_CONTINUUM_SETTINGS",
+            "Continuum planner structured output requires a valid chunk count.",
+        ) from error
+    return {
+        "type": "json_schema",
+        "json_schema": {
+            "name": "h3_continuum_plan_v2",
+            "strict": True,
+            "schema": schema,
+        },
+    }
+
+
 class _ApiChatHandler:
     def __init__(self, backend: "ApiProviderBackend", connection: ApiConnection, model_id: str) -> None:
         self.backend = backend
@@ -174,6 +241,7 @@ class _ApiChatHandler:
         max_tokens: int,
         seed: int | None,
         thinking: bool,
+        response_format: dict[str, Any] | None = None,
         **_unused: Any,
     ) -> dict[str, Any]:
         del top_k, seed
@@ -182,14 +250,18 @@ class _ApiChatHandler:
             "messages": messages,
             "stream": True,
         }
+        if response_format is not None:
+            payload["response_format"] = response_format
         preset = self.connection.preset
+        if response_format is not None and preset == "custom" and self.connection.compatibility_profile == "lm_studio":
+            payload["response_format"] = response_format
         if preset in {"openai", "gemini", "openrouter"}:
             payload["stream_options"] = {"include_usage": True}
         if preset == "openai":
             payload["max_completion_tokens"] = max_tokens
             payload["store"] = False
         else:
-            payload["max_tokens"] = max_tokens
+            payload["max_tokens"] = max_tokens + self.backend._reasoning_reserve_tokens
         # New OpenAI reasoning models and Gemini 3.6+ reject or deprecate
         # sampling controls. Keep those presets on the smallest portable set.
         if not thinking and preset in {"openrouter", "custom"}:
@@ -207,7 +279,9 @@ class _ApiChatHandler:
         elif thinking and preset == "openrouter":
             payload["reasoning"] = {"enabled": True, "exclude": True}
         elif preset == "custom" and self.connection.compatibility_profile == "lm_studio":
-            payload["reasoning_effort"] = "low" if thinking else "none"
+            # LM Studio/Qwen reasoning can route constrained JSON into reasoning_content.
+            # Structured Continuum planning therefore runs as an explicit non-thinking request.
+            payload["reasoning_effort"] = "none" if response_format is not None else ("low" if thinking else "none")
         return self.backend._request_chat_completion_stream(self.connection, payload)
 
 
@@ -219,10 +293,12 @@ class ApiProviderBackend:
         self.cancel_event = threading.Event()
         self.lock = threading.RLock()
         self._connection: http.client.HTTPConnection | None = None
+        self._socket: socket.socket | None = None
         self._connection_lock = threading.Lock()
         self._connections: dict[str, ApiConnection] = {}
         self._connections_lock = threading.RLock()
         self.model_id: str | None = None
+        self._reasoning_reserve_tokens = 0
         self._request_count = 0
         self._usage_sources: list[str] = []
         self._provider_request_ids: list[str] = []
@@ -255,6 +331,13 @@ class ApiProviderBackend:
         self.cancel_event.set()
         with self._connection_lock:
             connection = self._connection
+            stream_socket = self._socket
+        if stream_socket is not None:
+            # close() alone leaves the socket open while another thread waits for data on it.
+            try:
+                stream_socket.shutdown(socket.SHUT_RDWR)
+            except OSError:
+                pass
         if connection is not None:
             try:
                 connection.close()
@@ -486,6 +569,7 @@ class ApiProviderBackend:
             "externally_managed": True,
             "api_connection_id": connection.id,
             "api_preset": connection.preset,
+            "api_compatibility_profile": connection.compatibility_profile,
             "endpoint": connection.base_url,
             "remote_model": model_id,
             "source_label": f"{PRESETS[connection.preset]['name']} · API provider",
@@ -493,7 +577,8 @@ class ApiProviderBackend:
         }
 
     def _local_custom_model_metadata(self, connection: ApiConnection) -> dict[str, dict[str, Any]]:
-        if connection.preset != "custom" or not _is_loopback(urlsplit(connection.base_url).hostname or ""):
+        hostname = urlsplit(connection.base_url).hostname or ""
+        if connection.preset != "custom" or not (_is_loopback(hostname) or _is_private_lan(hostname)):
             return {}
         try:
             data, _headers = self._request_json(connection, "GET", "/api/v1/models")
@@ -627,6 +712,11 @@ class ApiProviderBackend:
             "connection_verified": connection.connection_verified,
         }
 
+    def _compatibility_profile(self, model_info: dict[str, Any]) -> str:
+        with self._connections_lock:
+            connection = self._connections.get(str(model_info.get("api_connection_id") or ""))
+        return connection.compatibility_profile if connection is not None else "generic"
+
     def disconnect(self, connection_id: str) -> bool:
         with self._connections_lock:
             connection = self._connections.pop(connection_id, None)
@@ -671,7 +761,13 @@ class ApiProviderBackend:
                 "API_RUNTIME_MANAGED",
                 "Context and KV cache are managed by the API provider. Set both options to Auto.",
             )
-        if thinking and model_info.get("thinking") is not True:
+        structured_planner = _uses_lm_studio_continuum_structured_output(
+            preset=str(model_info.get("api_preset") or ""),
+            compatibility_profile=str(model_info.get("api_compatibility_profile") or "generic"),
+            assembled=assembled,
+        )
+        effective_thinking = False if structured_planner else thinking
+        if effective_thinking and model_info.get("thinking") is not True:
             raise ModelError("API_THINKING_UNAVAILABLE", "This provider model does not report reasoning controls.")
         visual_input_count = sum(
             1 for item in assembled.get("media_inputs", []) if item.get("type") in {"image", "video"}
@@ -689,12 +785,12 @@ class ApiProviderBackend:
             estimated_input_tokens + THINKING_OUTPUT_TOKENS + CONTEXT_SAFETY_TOKENS,
         )
         standard_output_tokens = non_thinking_output_tokens(assembled)
-        desired_output = THINKING_OUTPUT_TOKENS if thinking else standard_output_tokens
+        desired_output = THINKING_OUTPUT_TOKENS if effective_thinking else standard_output_tokens
         provider_max_output = model_info.get("max_output_tokens")
         if isinstance(provider_max_output, int) and provider_max_output > 0:
             desired_output = min(desired_output, provider_max_output)
         available_output = context_tokens - estimated_input_tokens - CONTEXT_SAFETY_TOKENS
-        minimum_output = MINIMUM_OUTPUT_TOKENS if thinking else desired_output
+        minimum_output = MINIMUM_OUTPUT_TOKENS if effective_thinking else desired_output
         if available_output < minimum_output:
             raise ModelError(
                 "CONTEXT_BUDGET_EXCEEDED",
@@ -706,20 +802,31 @@ class ApiProviderBackend:
                 },
             )
         max_output_tokens = min(desired_output, available_output)
+        reasoning_reserve_tokens = 0
+        if known_context is not None and _reasoning_is_unmanaged(
+            str(model_info.get("api_preset") or ""),
+            self._compatibility_profile(model_info),
+        ):
+            # The server can reason before it answers, and those tokens count against max_tokens. A second share of
+            # the answer budget stays free, because a repair request also carries the first answer.
+            reasoning_reserve_tokens = max(0, min(THINKING_OUTPUT_TOKENS, available_output - 2 * max_output_tokens))
+            if isinstance(provider_max_output, int) and provider_max_output > 0:
+                reasoning_reserve_tokens = min(reasoning_reserve_tokens, provider_max_output - max_output_tokens)
         return {
             "requested_context_profile": "auto",
             "context_profile": "provider",
             "context_tokens": context_tokens,
             "requested_kv_cache": "auto",
             "kv_cache": "provider",
-            "thinking": thinking,
+            "thinking": effective_thinking,
             "estimated_text_tokens": estimated_text_tokens,
             "estimated_input_tokens": estimated_input_tokens,
             "visual_input_count": visual_input_count,
             "max_output_tokens": max_output_tokens,
             "reserved_output_tokens": max_output_tokens + CONTEXT_SAFETY_TOKENS,
-            "thinking_budget_reduced": thinking and max_output_tokens < THINKING_OUTPUT_TOKENS,
+            "thinking_budget_reduced": effective_thinking and max_output_tokens < THINKING_OUTPUT_TOKENS,
             "context_limit_known": known_context is not None,
+            "reasoning_reserve_tokens": reasoning_reserve_tokens,
         }
 
     def _request_chat_completion_stream(
@@ -739,6 +846,12 @@ class ApiProviderBackend:
         with self._connection_lock:
             self._connection = http_connection
         content_parts: list[str] = []
+        structured_reasoning_parts: list[str] = []
+        structured_output_request = (
+            connection.compatibility_profile == "lm_studio"
+            and isinstance(payload.get("response_format"), dict)
+            and payload["response_format"].get("type") == "json_schema"
+        )
         finish_reason: str | None = None
         usage: dict[str, Any] = {}
         usage_source = "missing"
@@ -750,6 +863,10 @@ class ApiProviderBackend:
                 body=body,
                 headers=self._headers(connection, "text/event-stream"),
             )
+            with self._connection_lock:
+                self._socket = getattr(http_connection, "sock", None)
+            if self.cancel_event.is_set():
+                raise ModelError("GENERATION_CANCELLED", "Generation was cancelled.")
             response = http_connection.getresponse()
             response_headers = {key.lower(): value for key, value in response.getheaders()}
             request_id = response_headers.get("x-request-id") or response_headers.get("x-openrouter-request-id")
@@ -759,12 +876,29 @@ class ApiProviderBackend:
                     data = json.loads(raw.decode("utf-8")) if raw else {}
                 except (UnicodeDecodeError, json.JSONDecodeError):
                     data = {}
-                raise self._http_error(connection.preset, response.status, data, response_headers)
+                provider_error = self._http_error(connection.preset, response.status, data, response_headers)
+                response_format = payload.get("response_format")
+                if (
+                    connection.compatibility_profile == "lm_studio"
+                    and isinstance(response_format, dict)
+                    and response_format.get("type") == "json_schema"
+                    and provider_error.code == "API_INVALID_REQUEST"
+                ):
+                    details = dict(provider_error.details or {})
+                    details["structured_output"] = "json_schema"
+                    raise ModelError(
+                        "API_STRUCTURED_OUTPUT_REJECTED",
+                        "LM Studio rejected the Continuum planner structured-output request.",
+                        details,
+                    ) from provider_error
+                raise provider_error
             while True:
                 if self.cancel_event.is_set():
                     raise ModelError("GENERATION_CANCELLED", "Generation was cancelled.")
                 line = response.readline()
                 if not line:
+                    if self.cancel_event.is_set():
+                        raise ModelError("GENERATION_CANCELLED", "Generation was cancelled.")
                     break
                 decoded = line.decode("utf-8", errors="replace").strip()
                 if not decoded or decoded.startswith(":") or not decoded.startswith("data:"):
@@ -806,6 +940,16 @@ class ApiProviderBackend:
                     for part in text:
                         if isinstance(part, dict) and isinstance(part.get("text"), str):
                             content_parts.append(part["text"])
+                if structured_output_request:
+                    # LM Studio currently has Qwen reasoning-model cases where the JSON-schema
+                    # grammar is applied to the separated reasoning stream and content stays empty.
+                    # Capture that provider field only for constrained planner requests; promote it
+                    # below only when it is itself complete JSON.
+                    reasoning_text = delta.get("reasoning_content")
+                    if not isinstance(reasoning_text, str):
+                        reasoning_text = delta.get("reasoning")
+                    if isinstance(reasoning_text, str):
+                        structured_reasoning_parts.append(reasoning_text)
                 if choice.get("finish_reason") is not None:
                     finish_reason = str(choice["finish_reason"])
         except ModelError:
@@ -822,19 +966,70 @@ class ApiProviderBackend:
             with self._connection_lock:
                 if self._connection is http_connection:
                     self._connection = None
+                    self._socket = None
             http_connection.close()
         content = "".join(content_parts)
+        if structured_output_request and not content.strip() and structured_reasoning_parts:
+            reasoning_candidate = "".join(structured_reasoning_parts).strip()
+            try:
+                json.loads(reasoning_candidate)
+            except json.JSONDecodeError:
+                pass
+            else:
+                content = reasoning_candidate
         if not usage:
             usage = {"prompt_tokens": 0, "completion_tokens": estimate_text_tokens(content)}
             usage_source = "estimated" if content else "missing"
+        if connection.preset == "custom":
+            content = _without_embedded_reasoning(content)
         self._request_count += 1
         self._usage_sources.append(usage_source)
         if request_id:
             self._provider_request_ids.append(request_id)
         return {
             "choices": [{"message": {"content": content}, "finish_reason": finish_reason or "stop"}],
+            "stream_finish_reason": finish_reason,
             "usage": usage,
         }
+
+    def scene_models(self) -> list[dict[str, Any]]:
+        """Public, secret-free snapshot of connected vision model choices."""
+        with self._connections_lock:
+            return [{**model, "remote": not _is_loopback(urlsplit(connection.base_url).hostname or "")}
+                    for connection in self._connections.values()
+                    for model in connection.models if model.get("capabilities", {}).get("images")]
+
+    def analyze_scene(self, model_info: dict[str, Any], body: dict[str, Any]) -> dict[str, Any]:
+        from ..scene_analysis import prepare_evidence, observation_messages, parse_observation, observation_response_format
+        from ..context import estimate_text_tokens, CONTEXT_SAFETY_TOKENS
+
+        with self.lock:
+            if not model_info.get("capabilities", {}).get("images"):
+                raise ModelError("SCENE_VISION_REQUIRED", "Choose a vision-capable connected API model in Prompt Writer.")
+            connection = self._get_connection(model_info["api_connection_id"])
+            content, ids, image_tokens = prepare_evidence(body)
+            messages = observation_messages(content, ids)
+            estimated = image_tokens + estimate_text_tokens(messages[0]["content"]) + 512
+            context = model_info.get("model_context_limit") or connection.custom_context_tokens
+            requested = body.get("context_budget", 8192)
+            if type(requested) is not int or not 2048 <= requested <= 49152:
+                raise ModelError("SCENE_CONTEXT_INVALID", "Scene context budget must be 2048–49152 tokens.")
+            limit = min(requested, context) if context else requested
+            output = min(2048, model_info.get("max_output_tokens") or 2048)
+            if estimated + output + CONTEXT_SAFETY_TOKENS > limit:
+                raise ModelError("CONTEXT_BUDGET_EXCEEDED", "Scene evidence exceeds the observation context budget. Reduce image MP or the per-shot image limit.")
+            if self.cancel_event.is_set():
+                raise ModelError("GENERATION_CANCELLED", "Scene analysis cancelled.")
+            result = _ApiChatHandler(self, connection, model_info["remote_model"])(
+                messages=messages, temperature=0., top_p=1., top_k=1,
+                max_tokens=output, seed=None, thinking=False,
+                response_format=observation_response_format(ids))
+            if self.cancel_event.is_set():
+                raise ModelError("GENERATION_CANCELLED", "Scene analysis cancelled.")
+            observation = parse_observation(result, ids)
+            return {"version": 1, "model_id": model_info["id"], "observation": observation,
+                    "estimated_input_tokens": estimated, "context_tokens": limit,
+                    "server_managed_lifecycle": True}
 
     def generate(
         self,
@@ -862,13 +1057,17 @@ class ApiProviderBackend:
                 thinking=thinking,
             )
             self.model_id = model_info["id"]
+            self._reasoning_reserve_tokens = int(runtime_plan.get("reasoning_reserve_tokens") or 0)
             try:
                 if on_phase:
                     on_phase("loading_model")
                 handler = _ApiChatHandler(self, connection, model_info["remote_model"])
+                response_format = _lm_studio_continuum_response_format(connection, assembled)
+                structured_planner = response_format is not None
 
                 def complete(**kwargs: Any) -> dict[str, Any]:
                     kwargs.pop("purpose", None)
+                    kwargs["response_format"] = response_format
                     return handler(**kwargs)
 
                 result = run_h3_pipeline(
@@ -879,7 +1078,7 @@ class ApiProviderBackend:
                     complete=complete,
                     count_text_tokens=lambda text: estimate_text_tokens(text) + 1,
                     is_cancelled=self.cancel_event.is_set,
-                    thinking=thinking,
+                    thinking=False if structured_planner else thinking,
                     seed=seed,
                     on_phase=on_phase,
                 )
@@ -904,7 +1103,16 @@ class ApiProviderBackend:
                     "upstream_providers": sorted(self._upstream_providers),
                     "server_managed_lifecycle": True,
                 }
-            except ModelError:
+            except ModelError as error:
+                if error.code == "GENERATION_TRUNCATED" and _reasoning_is_unmanaged(
+                    connection.preset, connection.compatibility_profile
+                ):
+                    error.message = (
+                        "The server reached the output limit before it completed the prompt. If its model reasons before "
+                        "it answers, turn reasoning off on the server"
+                        + (", or reconnect with the server's context size in Known context, so that Writer can reserve "
+                           "tokens for it." if not runtime_plan.get("context_limit_known") else ".")
+                    )
                 raise
             except Exception as error:
                 raise ModelError(
@@ -912,6 +1120,8 @@ class ApiProviderBackend:
                     "The API provider could not generate a prompt.",
                     {"provider": connection.preset, "reason": str(error)},
                 ) from error
+            finally:
+                self._reasoning_reserve_tokens = 0
 
 
 BACKEND = ApiProviderBackend()
