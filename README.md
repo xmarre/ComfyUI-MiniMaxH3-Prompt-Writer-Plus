@@ -8,11 +8,21 @@
 
 H3 Prompt Writer is a prompt-writing workspace for MiniMax H3 inside ComfyUI. Start with a plain-language Creative Brief, add optional image, video, or audio references, and generate an editable prompt in the format expected by H3.
 
-It is a ComfyUI UI extension, not a workflow node. It writes prompt text for your existing H3 workflow. It does not run MiniMax H3, change the graph, or queue a video.
+Prompt Writer runs as a ComfyUI UI extension. It can write directly to your workflow when you use Apply or enable the Image Conveyor queue integration.
 
 **ComfyUI extension v0.5.0** · [Download ZIP](https://github.com/xmarre/ComfyUI-MiniMaxH3-Prompt-Writer-Plus/releases/download/v0.5.0/ComfyUI-MiniMaxH3-Prompt-Writer-Plus-v0.5.0.zip) · [Release notes](RELEASE_NOTES.md) · [Installation](docs/INSTALLATION.md)
 
 Upstream standalone for Windows: **0.1.3** · [Download ZIP](https://github.com/duckyshell/ComfyUI-MiniMaxH3-Prompt-Writer/releases/download/standalone-v0.1.3/H3-Prompt-Writer-Standalone-Windows-v0.1.3.zip) · [Setup guide](standalone/README.md)
+
+## Image Conveyor batches
+
+Set the video mode, model, creative brief and media. In [Image Conveyor](https://github.com/xmarre/ComfyUI-Image-Conveyor), enable **Queue options and bulk tools → Prompt Writer per run**. Use the normal ComfyUI batch count. The Writer window may stay closed.
+
+- Single prompts use one connected, managed positive State Manager Text Box and save Fixed format.
+- For Continuum, match the sampler geometry and use Auto or Timeline. Connect Sequence Prompt to a managed positive Text Box, optionally via ImpactWildcardProcessor and Krea2SemanticPrompt. Queue writes update the raw text. The semantic node still supplies its expanded string to the sampler through normal parsing.
+- State Manager v5 must confirm every write. Use a dedicated editable preset without prompt or character randomization. Existing semantic range annotations can prevent replacement. The last applied prompt remains saved.
+
+All prompts are generated before rendering so Auto VRAM can hand memory back to ComfyUI. The current Writer media is reused across requests. Conveyor image reservations still advance per submission. Each request uses a fresh random seed. Duplicate text within a batch gets up to two retries, which can incur additional provider charges. Generation failure or persistent duplicates stop preparation. Distinct text cannot guarantee distinct scenes.
 
 ## Creative brief library
 

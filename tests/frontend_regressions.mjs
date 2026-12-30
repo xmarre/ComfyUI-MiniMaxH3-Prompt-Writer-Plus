@@ -2902,3 +2902,67 @@ test("brief library ignores late previews and only loads an explicit selection",
   assert.equal(editor.value, "[[second]]");
   assert.equal(editor.event, "input");
 });
+
+const queueModule = (await readFile(new URL("../web/queue_writer.js", import.meta.url), "utf8"))
+  .replace("./continuum.js", "data:text/javascript;base64," + continuumEncoded);
+const { prepareWriterBatch } = await import("data:text/javascript;base64," + Buffer.from(queueModule).toString("base64"));
+
+function writerBatch(t, responses) {
+  const fixture = stateManagerContinuumGraph({ managed: true, chunks: 2, chunkSeconds: 7 });
+  const writes = [];
+  globalThis.__doraStateManagerPromptApi = {
+    contract_version: 5,
+    capabilities: ["backend_impact_prompt_bridge_v1", "backend_persistent_text_write_v1", "prompt_document_v1"],
+    async setPromptDocument(manager, node, payload) {
+      assert.equal(node, fixture.stateText);
+      writes.push(payload);
+      fixture.textWidget.value = payload.text;
+      return { persistent_verified: true, contract_version: 5, write_revision: "backend-document-write-v1", prompt_document: payload.prompt_document };
+    },
+  };
+  t.after(() => { delete globalThis.__doraStateManagerPromptApi; });
+  const options = { app: fixture.app, count: 4, check() {}, progress() {}, generate: async () => responses.shift() };
+  return { ...fixture, writes, options };
+}
+
+test("four Writer runs persist only their own prompt and retry non-adjacent duplicates", async t => {
+  const { options, writes } = writerBatch(t, ["a b", "c", "a  b", "d", "e"].map(text => ({ text })));
+  const next = await prepareWriterBatch(options);
+  assert.equal(writes.length, 0);
+  for (const text of ["a b", "c", "d", "e"]) {
+    const verify = await next();
+    verify({ 1: { inputs: { text, state_control: ["3", 7] } } });
+    assert.throws(() => verify({}), /does not match/);
+  }
+  assert.deepEqual(writes.map(item => item.text), ["a b", "c", "d", "e"]);
+  assert.ok(writes.every(item => item.prompt_document.format === "fixed"));
+  await assert.rejects(next(), /No prepared/);
+});
+
+test("Writer aborts without applying stale, cancelled, repeated or redirected drafts", async t => {
+  const { options, writes, graph } = writerBatch(t, Array(4).fill({ text: "same" }));
+  await assert.rejects(prepareWriterBatch(options), /repeated/);
+  await assert.rejects(prepareWriterBatch(options), /without a prompt/);
+  const next = await prepareWriterBatch({ ...options, count: 1, generate: async () => ({ text: "new" }) });
+  graph.getNodeById(3).widgets[1].value = "changed";
+  await assert.rejects(next(), /changed/);
+  graph.getNodeById(3).widgets.push({ name: "ui_state_json", value: '{"queue_prompt_wildcard":true}' });
+  await assert.rejects(prepareWriterBatch(options), /randomization/);
+  assert.equal(writes.length, 0);
+});
+
+test("queued Timeline follows the semantic text output through Impact without changing manual Apply", async t => {
+  const { graph, options, writes, samplers } = writerBatch(t, []);
+  graph._nodes.push({ id: 44, type: "Krea2SemanticPrompt", inputs: [{ name: "text", link: 45 }],
+    outputs: [{ name: "expanded_text", type: "STRING" }] });
+  graph.links[45] = { origin_id: 2, origin_slot: 0 };
+  graph.links[10].origin_id = 44;
+  assert.equal(connectedSequenceTextSource(graph, samplers[0]).status, "incompatible_source");
+  const sequence = { settings: { chunks: 2, chunk_seconds: 7 }, prompts: ["One", "Two"] };
+  const text = serializeContinuumPrompts(sequence.prompts, { chunkSeconds: 7 });
+  const next = await prepareWriterBatch({ ...options, timeline: true, count: 1, generate: async () => ({ text, sequence }) });
+  await next();
+  assert.equal(writes[0].prompt_document.routing, "logical_chunks");
+  graph.links[10].origin_slot = 1;
+  await assert.rejects(prepareWriterBatch({ ...options, timeline: true }), /Connect/);
+});

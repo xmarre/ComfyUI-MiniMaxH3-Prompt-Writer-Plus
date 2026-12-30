@@ -1,5 +1,9 @@
 # Changelog
 
+## Unreleased
+
+- Added Image Conveyor batch generation with per-run, verified State Manager writes for single prompts and Continuum sequences.
+
 ## 0.5.0 - 2026-12-29
 
 ### Features

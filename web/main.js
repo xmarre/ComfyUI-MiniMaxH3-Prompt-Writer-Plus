@@ -1,3 +1,4 @@
+import { prepareWriterBatch } from "./queue_writer.js";
 import { openBriefLibrary } from "./brief_library.js";
 import { app } from "/scripts/app.js";
 import { cancel, clearMedia, diagnoseGGUFRuntime, disconnectApiProvider, fetchComfyImageFile, freeComfyVram, generate, getApiProviderModels, getApiProviderPresets, getGuides, getModels, getOllamaStatus, getStatus, getSystemPrompt, materializeWorkflowImage, probeApiProvider, probeExternalServer, refine, removeMedia, reorderMedia, resampleMedia, unloadModel, uploadMedia } from "./api/h3studio.js";
@@ -2057,6 +2058,7 @@ async function startGenerationPreview() {
       ];
       showToast(studio.mode === "Music3" ? "Caption generated" : "Prompt generated", details.filter(Boolean).join(" · "));
     }
+    return { text: result.prompt, sequence: continuumRequest ? studio.continuumSequence : null };
   } catch (error) {
     if (error.code !== "GENERATION_CANCELLED") {
       // The toast closes on the next click. This line stays under the unchanged output.
@@ -4300,8 +4302,32 @@ function createStudio() {
   renderPromptHighlights();
   syncSystemPromptEditors();
   setMusicSystemPromptProfile(studio.musicSystemPromptProfile);
-  refreshModels();
+  studio.initialModels = refreshModels();
   return studio;
+}
+
+async function prepareQueue(count, isCurrent, progress) {
+  const current = createStudio();
+  await current.initialModels;
+  const { mode, generationTarget, selectedModel } = current;
+  const brief = currentBriefTextarea().value;
+  if (mode === "Music3" || !selectedModel) throw new Error("Select a video prompt mode and a model in Prompt Writer.");
+  const check = () => {
+    isCurrent();
+    if (studio !== current || current.mode !== mode || current.generationTarget !== generationTarget ||
+        current.selectedModel?.id !== selectedModel.id || currentBriefTextarea().value !== brief) {
+      throw new Error("Prompt Writer settings changed during queue preparation.");
+    }
+  };
+  const generate = async () => {
+    if (current.requestBusy || current.vramHandoffInFlight) throw new Error("Prompt Writer is already busy.");
+    return startGenerationPreview();
+  };
+  const applyNext = await prepareWriterBatch({
+    app, count, check, progress, mode, timeline: generationTarget === "continuum", generate,
+  });
+  if (writerAutoVramApplies()) await unloadWriterModelsBeforeQueue();
+  return applyNext;
 }
 
 function openStudio() {
@@ -4454,6 +4480,7 @@ app.registerExtension({
       onError: showVramHandoffQueueError,
       onQueueHandoffEnd: () => vramHandoffCoordinator.finishQueueHandoff(),
     });
+    globalThis.__h3PromptWriterQueueV1 = Object.freeze({ prepare: prepareQueue });
     installLauncher();
   },
 });
