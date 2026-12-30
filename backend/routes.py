@@ -1136,6 +1136,22 @@ async def get_api_provider_models(request: web.Request) -> web.Response:
     return web.json_response(result)
 
 
+@routes.post(f"{ROUTE_PREFIX}/api-provider/queue-status")
+async def api_queue_status(request: web.Request) -> web.Response:
+    body = await _json_body(request) or {}
+    try:
+        activity = await asyncio.to_thread(
+            API_PROVIDER_BACKEND.basalt_activity, str(body.get("connection_id") or ""), str(body.get("model_id") or ""),
+        )
+    except ModelError as error:
+        return _error(error.code, error.message, status=_model_error_status(error), details=error.details)
+    return web.json_response({
+        **activity,
+        "comfyui": comfyui_runtime_snapshot(getattr(PromptServer.instance, "prompt_queue", None)),
+        "gpu_memory": gpu_memory_snapshot(),
+    })
+
+
 @routes.post(f"{ROUTE_PREFIX}/api-provider/disconnect")
 async def disconnect_api_provider(request: web.Request) -> web.Response:
     body = await _json_body(request)

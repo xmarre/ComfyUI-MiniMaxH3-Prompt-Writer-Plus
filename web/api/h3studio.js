@@ -28,6 +28,9 @@ export const getOllamaStatus = (host = null) => request(`/ollama/status${ollamaQ
 export const getApiProviderPresets = () => request("/api-provider/presets");
 export const probeApiProvider = (payload) => post("/api-provider/probe", payload);
 export const getApiProviderModels = (connectionId) => post("/api-provider/models", { connection_id: connectionId });
+export const getApiQueueStatus = model => post("/api-provider/queue-status", {
+  connection_id: model.api_connection_id, model_id: model.remote_model,
+});
 export const disconnectApiProvider = (connectionId) => post("/api-provider/disconnect", { connection_id: connectionId });
 export const getGuides = () => request("/guides");
 export const getGuide = (mode) => request(`/guides/${encodeURIComponent(mode)}`);

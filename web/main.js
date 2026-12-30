@@ -1,7 +1,7 @@
 import { prepareWriterBatch } from "./queue_writer.js";
 import { openBriefLibrary } from "./brief_library.js";
 import { app } from "/scripts/app.js";
-import { cancel, clearMedia, diagnoseGGUFRuntime, disconnectApiProvider, fetchComfyImageFile, freeComfyVram, generate, getApiProviderModels, getApiProviderPresets, getGuides, getModels, getOllamaStatus, getStatus, getSystemPrompt, materializeWorkflowImage, probeApiProvider, probeExternalServer, refine, removeMedia, reorderMedia, resampleMedia, unloadModel, uploadMedia } from "./api/h3studio.js";
+import { getApiQueueStatus, cancel, clearMedia, diagnoseGGUFRuntime, disconnectApiProvider, fetchComfyImageFile, freeComfyVram, generate, getApiProviderModels, getApiProviderPresets, getGuides, getModels, getOllamaStatus, getStatus, getSystemPrompt, materializeWorkflowImage, probeApiProvider, probeExternalServer, refine, removeMedia, reorderMedia, resampleMedia, unloadModel, uploadMedia } from "./api/h3studio.js";
 import { availableReferenceTags, comfyVramIsAlreadyEmpty, createSessionId, fileCountFromDataTransfer, insertReferenceAtCaret, isChoiceMenuInteraction, isGuideMenuInteraction, isRuntimeMenuInteraction, moveOntoTarget, replacementTargetForFileDrop, replaceEventListener, vramReleaseReachedTarget } from "./compat.js";
 import {
   applySequenceToContinuum,
@@ -48,7 +48,7 @@ import {
   restoredModelAfterDiscovery,
   selectModelState,
 } from "./studio_state.js";
-import { autoVramControlMarkup, createVramHandoffCoordinator, installVramHandoff, isLocalOllamaHost, releaseComfyVramWhenIdle, unloadWriterModels } from "./vram_handoff.js";
+import { waitForConveyorIdle, autoVramControlMarkup, createVramHandoffCoordinator, installVramHandoff, isLocalOllamaHost, releaseComfyVramWhenIdle, unloadWriterModels } from "./vram_handoff.js";
 
 const EXTENSION_NAME = "minimax.h3.prompt.studio";
 const VRAM_HANDOFF_SUPPORTED = typeof app?.queuePrompt === "function";
@@ -2715,7 +2715,7 @@ function selectModel(model, { preserveSettingsProvider = false } = {}) {
     studio.generationTarget === "continuum"
     && Boolean(studio.continuumSequence?.plan)
   );
-  const switchedToT2VA = !isGenerationModeAvailable(model, studio.mode, {
+  const switchedToT2VA = model != null && !isGenerationModeAvailable(model, studio.mode, {
     generationTarget: studio.generationTarget,
     hasVisualMedia,
     continuumRefinement: savedContinuumRefinement,
@@ -3127,7 +3127,7 @@ async function refreshApiProviderModels() {
   }
 }
 
-async function refreshModels() {
+async function refreshModels({ forQueue = false } = {}) {
   try {
     const [result, status, ollamaStatus, apiPresets] = await Promise.all([
       getModels(),
@@ -3157,13 +3157,13 @@ async function refreshModels() {
     studio.modelDirectory = result.model_directory || "ComfyUI/models/LLM/";
     studio.gpuMemory = status.gpu_memory;
     updatePromptResidency(status);
-    const restoredModel = !selectedBeforeRefresh ? restoredModelAfterDiscovery(studio) : null;
+    const restoredModel = !selectedBeforeRefresh ? restoredModelAfterDiscovery(studio, { forQueue }) : null;
     selectModel(
       restoredModel
       || studio.models.find((model) => model.id === selectedId)
       || (selectedBeforeRefresh?.family === "ollama" && selectedBeforeRefresh.endpoint === studio.ollamaHost ? selectedBeforeRefresh : null)
       || (selectedBeforeRefresh?.family === "api" ? selectedBeforeRefresh : null)
-      || restoredModelAfterDiscovery(studio),
+      || restoredModelAfterDiscovery(studio, { forQueue }),
       { preserveSettingsProvider: studio.root.classList.contains("is-settings-open") },
     );
     studio.preferencesRestoring = false;
@@ -3563,7 +3563,7 @@ function setFullscreen(fullscreen) {
   saveUserPreferences(localStorage, studio);
 }
 
-function createStudio() {
+function createStudio({ forQueue = false } = {}) {
   if (studio) return studio;
   injectStyles();
   const studioBrandIcon = new URL("./assets/h3-prompt-writer-launcher.svg", import.meta.url).href;
@@ -4302,13 +4302,16 @@ function createStudio() {
   renderPromptHighlights();
   syncSystemPromptEditors();
   setMusicSystemPromptProfile(studio.musicSystemPromptProfile);
-  studio.initialModels = refreshModels();
+  studio.initialModels = refreshModels({ forQueue });
   return studio;
 }
 
 async function prepareQueue(count, isCurrent, progress) {
-  const current = createStudio();
+  const current = createStudio({ forQueue: true });
   await current.initialModels;
+  if (!current.selectedModel && current.preferredProvider === "api") {
+    throw new Error("Reconnect the API provider in Prompt Writer before queueing. The previous session has ended.");
+  }
   const { mode, generationTarget, selectedModel } = current;
   const brief = currentBriefTextarea().value;
   if (mode === "Music3" || !selectedModel) throw new Error("Select a video prompt mode and a model in Prompt Writer.");
@@ -4319,6 +4322,17 @@ async function prepareQueue(count, isCurrent, progress) {
       throw new Error("Prompt Writer settings changed during queue preparation.");
     }
   };
+  const basalt = selectedModel.basalt_status === true;
+  const idle = async (after) => {
+    const status = await waitForConveyorIdle({
+      read: () => getApiQueueStatus(selectedModel), check, after,
+    });
+    console.info("[Prompt Writer] Conveyor", after ? "before submission" : "before writing", {
+      provider: "Basalt", asleep: status.asleep, freeMiB: status.gpu_memory?.free_mb,
+      torchReservedMiB: status.gpu_memory?.torch_reserved_mb,
+    });
+  };
+  if (basalt) await idle(false);
   const generate = async () => {
     if (current.requestBusy || current.vramHandoffInFlight) throw new Error("Prompt Writer is already busy.");
     return startGenerationPreview();
@@ -4326,7 +4340,8 @@ async function prepareQueue(count, isCurrent, progress) {
   const applyNext = await prepareWriterBatch({
     app, count, check, progress, mode, timeline: generationTarget === "continuum", generate,
   });
-  if (writerAutoVramApplies()) await unloadWriterModelsBeforeQueue();
+  if (basalt) await idle(true);
+  else if (writerAutoVramApplies()) await unloadWriterModelsBeforeQueue();
   return applyNext;
 }
 

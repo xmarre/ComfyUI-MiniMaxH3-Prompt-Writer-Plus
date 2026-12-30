@@ -143,6 +143,17 @@ class RouteStabilityTests(unittest.IsolatedAsyncioTestCase):
             "model_id": "ollama::test-model",
         }
 
+    async def test_queue_status_reports_server_activity_and_device_memory(self):
+        with (
+            patch.object(routes.API_PROVIDER_BACKEND, "basalt_activity", return_value={"busy": True}) as read,
+            patch.object(routes, "comfyui_runtime_snapshot", return_value={"available": True, "queue_running": 1}),
+            patch.object(routes, "gpu_memory_snapshot", return_value={"free_mb": 1500}),
+        ):
+            response = await routes.api_queue_status(_Request(body={"connection_id": "conn", "model_id": "writer"}))
+        read.assert_called_once_with("conn", "writer")
+        self.assertEqual(self.payload(response), {"busy": True, "gpu_memory": {"free_mb": 1500},
+                                                 "comfyui": {"available": True, "queue_running": 1}})
+
     async def test_status_exposes_read_only_comfy_state_and_all_ollama_residency_targets(self):
         direct = {"loaded": False, "loaded_model_id": None}
         ollama = {"ollama_running": False, "writer_retained_models": []}

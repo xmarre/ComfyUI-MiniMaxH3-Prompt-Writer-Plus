@@ -24,6 +24,12 @@ Set the video mode, model, creative brief and media. In [Image Conveyor](https:/
 
 All prompts are generated before rendering so Auto VRAM can hand memory back to ComfyUI. The current Writer media is reused across requests. Conveyor image reservations still advance per submission. Each request uses a fresh random seed. Duplicate text within a batch gets up to two retries, which can incur additional provider charges. Generation failure or persistent duplicates stop preparation. Distinct text cannot guarantee distinct scenes.
 
+### Sharing a GPU with Basalt
+
+A detected local or private-LAN Basalt Custom API model uses read-only activity checks. Conveyor waits for earlier ComfyUI work and Basalt requests to finish before writing. After the last draft, it waits for both queues to be idle and for device free memory to settle when telemetry is available. Disable the Conveyor switch to cancel a wait. The browser console reports free memory and PyTorch reserved memory at both boundaries.
+
+The model stays resident according to its server settings. Conveyor sends no sleep, unload or cache-clear commands. Idle weights still need VRAM. A stable reading cannot guarantee that a given workflow will fit. Detection requires a `/v1` endpoint whose model listing identifies Basalt. If Writer starts in the background with an expired API session, reconnect the provider before queueing.
+
 ## Creative brief library
 
 In the ComfyUI video editor, open **Save / load briefs** under the Creative Brief field. Give the current text a unique name and choose **Save current as new**. Search by words in the name or text, sort by recent changes or name, and enter a page number to jump through large collections. Select a result to preview it. **Load** copies the text into the active draft. Editing the draft leaves the saved version unchanged until you choose **Overwrite with current**. Rename and delete act on the selected entry.

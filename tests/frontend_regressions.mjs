@@ -19,6 +19,7 @@ const {
   releaseComfyVramWhenIdle,
   unloadWriterModels,
   writerResidencyTargets,
+  waitForConveyorIdle,
 } = await import(`data:text/javascript;base64,${vramHandoffEncoded}`);
 const continuumSource = await readFile(new URL("../web/continuum.js", import.meta.url), "utf8");
 const continuumEncoded = Buffer.from(continuumSource).toString("base64");
@@ -2965,4 +2966,33 @@ test("queued Timeline follows the semantic text output through Impact without ch
   assert.equal(writes[0].prompt_document.routing, "logical_chunks");
   graph.links[10].origin_slot = 1;
   await assert.rejects(prepareWriterBatch({ ...options, timeline: true }), /Connect/);
+});
+
+test("expired API sessions do not switch a closed Writer to a local runtime", () => {
+  const local = { family: "gguf", id: "local", runtime_ready: true };
+  const state = { preferredProvider: "api", models: [local], preferredDirectModelId: local.id };
+  assert.equal(restoredModelAfterDiscovery(state, { forQueue: true }), null);
+  const api = { family: "api", remote_model: "selected" };
+  assert.equal(restoredModelAfterDiscovery({ ...state, apiProviderModels: [api], apiProviderConfig: { model_id: "selected" } }, { forQueue: true }), api);
+});
+
+test("Conveyor waits for prior H3 jobs and Basalt cleanup, then accepts an idle resident model", async () => {
+  const status = (free_mb, busy = false, queue_running = 0, queue_pending = 0) => ({
+    busy, asleep: false, gpu_memory: { free_mb }, comfyui: { available: true, queue_running, queue_pending },
+  });
+  const samples = [status(10, false, 1), status(20, false, 0, 1), status(30, true), status(5000)];
+  const opts = { read: async () => samples.shift(), check() {}, sleep: async () => {} };
+  await waitForConveyorIdle({ ...opts, after: false });
+  assert.equal(samples.length, 0);
+  samples.push(status(1500), status(1501, true), status(1501), status(4100), status(5000), status(5010));
+  const result = await waitForConveyorIdle({ ...opts, after: true });
+  assert.equal(samples.length, 0);
+  assert.equal(result.asleep, false);
+});
+
+test("Conveyor idle wait respects cancellation and missing activity data", async () => {
+  const opts = { read: async () => ({ busy: true, comfyui: { available: true } }), sleep: async () => {} };
+  let calls = 0;
+  await assert.rejects(waitForConveyorIdle({ ...opts, check() { if (++calls === 3) throw Error("cancel"); } }), /cancel/);
+  await assert.rejects(waitForConveyorIdle({ ...opts, check() {}, read: async () => ({}) }), { code: "QUEUE_STATUS_UNAVAILABLE" });
 });

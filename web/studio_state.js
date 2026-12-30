@@ -439,7 +439,12 @@ export function selectModelState(state, model, { preserveSettingsProvider = fals
   return state;
 }
 
-export function restoredModelAfterDiscovery(state) {
+export function restoredModelAfterDiscovery(state, { forQueue = false } = {}) {
+  // API credentials are session-only. An expired session must never start
+  // a local inference runtime behind a closed Writer window.
+  if (forQueue && state.preferredProvider === "api") {
+    return state.apiProviderModels?.find(model => model.remote_model === state.apiProviderConfig?.model_id) || null;
+  }
   const preferredDirect = state.models.find((model) => model.family === "gguf" && model.id === state.preferredDirectModelId && model.runtime_ready);
   const preferredProviderModel = state.preferredProvider === "direct"
     ? preferredDirect

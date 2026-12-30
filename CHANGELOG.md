@@ -2,6 +2,8 @@
 
 ## Unreleased
 
+- Wait for a detected Basalt server and ComfyUI to finish active work at Conveyor batch boundaries. Preserve server residency and prevent background startup from silently selecting a local model for a disconnected API session.
+
 - Added Image Conveyor batch generation with per-run, verified State Manager writes for single prompts and Continuum sequences.
 
 ## 0.5.0 - 2026-12-29
