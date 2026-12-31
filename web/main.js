@@ -2001,9 +2001,13 @@ async function startGenerationPreview() {
     }
   }
   setGenerationState("busy", continuumRequest ? "Planning sequence" : remote ? "Contacting provider" : "Loading model", generationDetail);
-  studio.statusTimer = setInterval(async () => {
+  let lastPhase = null;
+  const timer = studio.statusTimer = setInterval(async () => {
     try {
       const status = await getStatus(studio.ollamaHost);
+      if (studio?.statusTimer !== timer) return;
+      if (status.phase === "queued" && lastPhase === "queued") return;
+      lastPhase = status.phase;
       const labels = { queued: "Queued in ComfyUI", preparing: "Preparing Writer", loading_model: remote ? "Contacting provider" : "Loading model", processing_media: "Processing references", planning_sequence: "Planning sequence", generating_chunk: "Generating chunk", generating: "Generating", cancelling: "Cancelling" };
       if (labels[status.phase]) {
         const sequenceDetail = status.phase === "generating_chunk" && status.sequence_chunk_index

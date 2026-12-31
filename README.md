@@ -14,6 +14,14 @@ Prompt Writer runs as a ComfyUI UI extension. It can write directly to your work
 
 Upstream standalone for Windows: **0.1.3** · [Download ZIP](https://github.com/duckyshell/ComfyUI-MiniMaxH3-Prompt-Writer/releases/download/standalone-v0.1.3/H3-Prompt-Writer-Standalone-Windows-v0.1.3.zip) · [Setup guide](standalone/README.md)
 
+## Queue a Writer request
+
+Click **Generate** or **Refine** while ComfyUI is rendering. Writer adds one job at normal priority. Existing jobs run first. The model call starts when the Writer job runs. A Continuum plan and its chunks share one job. Later renders wait for the Writer worker to finish. This also applies to remote providers.
+
+Keep the browser connected until the result arrives. Writer accepts one outstanding request at a time. Use **Cancel** in Writer or remove its pending job in ComfyUI. Queue history contains a one-use identifier. To retry, submit from Writer again. No workflow edits are required.
+
+Auto VRAM can defer ComfyUI model release until the Writer job starts. Basalt retains its own residency policy. Like other separate workflows, a Writer job can cause ComfyUI to evict cached node outputs, depending on cache settings.
+
 ## Image Conveyor batches
 
 Set the video mode, model, creative brief and media. In [Image Conveyor](https://github.com/xmarre/ComfyUI-Image-Conveyor), enable **Queue options and bulk tools → Prompt Writer per run**. Use the normal ComfyUI batch count. The Writer window may stay closed.

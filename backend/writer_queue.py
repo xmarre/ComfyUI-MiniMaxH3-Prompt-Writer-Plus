@@ -4,6 +4,7 @@ import asyncio
 import threading
 import time
 from dataclasses import dataclass, field
+from typing import Callable
 
 NODE_TYPE = "H3PromptWriterRequest"
 
@@ -15,7 +16,7 @@ class QueueCancelled(Exception):
 @dataclass
 class _Turn:
     queue: object
-    cancel: object
+    cancel: Callable[[], object]
     release_models: bool
     started: threading.Event = field(default_factory=threading.Event)
     finished: threading.Event = field(default_factory=threading.Event)
@@ -67,7 +68,8 @@ def finish(request_id, success):
 class WriterRequest:
     """Only the live HTTP handler owns the payload and receives the result."""
 
-    CATEGORY = "_for_testing"
+    CATEGORY = "H3 Prompt Writer"
+    DEPRECATED = True  # Internal job, hidden from normal node search.
     OUTPUT_NODE = True
     RETURN_TYPES = ()
     FUNCTION = "run"
@@ -82,7 +84,7 @@ class WriterRequest:
 
         with _lock:
             turn = _turns.get(ticket)
-        if turn is None or get_executing_context().prompt_id != ticket:
+        if turn is None or getattr(get_executing_context(), "prompt_id", None) != ticket:
             raise RuntimeError("Expired Writer request. Submit a new request in Prompt Writer.")
 
         try:
