@@ -1738,6 +1738,8 @@ async function prepareWriterVram(token) {
     });
     return writerAttemptIsCurrent(token);
   } catch (error) {
+    // A busy queue defers model release to the Writer's execution turn.
+    if (["COMFYUI_BUSY", "COMFYUI_BECAME_BUSY"].includes(error.code)) return writerAttemptIsCurrent(token);
     if (error.code !== "WRITER_PREPARATION_CANCELLED") {
       showToast("Auto VRAM could not prepare memory", error.message, error.details);
     }
@@ -2002,7 +2004,7 @@ async function startGenerationPreview() {
   studio.statusTimer = setInterval(async () => {
     try {
       const status = await getStatus(studio.ollamaHost);
-      const labels = { loading_model: remote ? "Contacting provider" : "Loading model", processing_media: "Processing references", planning_sequence: "Planning sequence", generating_chunk: "Generating chunk", generating: "Generating", cancelling: "Cancelling" };
+      const labels = { queued: "Queued in ComfyUI", preparing: "Preparing Writer", loading_model: remote ? "Contacting provider" : "Loading model", processing_media: "Processing references", planning_sequence: "Planning sequence", generating_chunk: "Generating chunk", generating: "Generating", cancelling: "Cancelling" };
       if (labels[status.phase]) {
         const sequenceDetail = status.phase === "generating_chunk" && status.sequence_chunk_index
           ? `Chunk ${status.sequence_chunk_index} of ${status.sequence_chunk_total} · ${generationDetail}`
@@ -2017,7 +2019,7 @@ async function startGenerationPreview() {
       lyrics: studio.mode === "Music3" ? studio.root.querySelector("[data-music-lyrics]").value : "",
       seed: newGenerationSeed(),
       downstreamReferenceInventory,
-    })));
+    }), writerAutoVramApplies()));
     const output = studio.root.querySelector("[data-output]");
     if (continuumRequest) {
       studio.continuumSequence = sequenceStateFromResult(result);
@@ -3334,7 +3336,7 @@ async function submitLyricsRefinement() {
       useMusicBrief,
       creativeBrief: musicBrief,
       seed: newGenerationSeed(),
-    })));
+    }), writerAutoVramApplies()));
     studio.lyricsRestore = { lyrics: currentLyrics };
     lyrics.value = result.prompt;
     const restore = panel.querySelector("[data-lyrics-refine-restore]");
@@ -3483,7 +3485,7 @@ async function submitRefinement() {
       seed: newGenerationSeed(),
       chunkIndex: selectedChunk,
       downstreamReferenceInventory,
-    })));
+    }), writerAutoVramApplies()));
     studio.refineRestore = {
       prompt: previousPrompt,
       meta: previousMeta,

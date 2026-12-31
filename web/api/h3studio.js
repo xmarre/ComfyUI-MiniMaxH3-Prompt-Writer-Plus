@@ -36,10 +36,10 @@ export const getGuides = () => request("/guides");
 export const getGuide = (mode) => request(`/guides/${encodeURIComponent(mode)}`);
 export const getSystemPrompt = (mode) => request(`/system-prompt/${encodeURIComponent(mode)}`);
 export const assemble = (payload) => post("/assemble", payload);
-export const generate = (payload) => post("/generate", payload);
+export const generate = (payload, releaseModels = false) => post("/generate", { ...payload, queue_release_models: releaseModels });
 export const cancel = () => post("/cancel");
 export const unloadModel = (target = {}) => post("/unload", target);
-export const refine = (payload) => post("/refine", payload);
+export const refine = (payload, releaseModels = false) => post("/refine", { ...payload, queue_release_models: releaseModels });
 
 export async function freeComfyVram() {
   const response = await api.fetchApi("/free", {
