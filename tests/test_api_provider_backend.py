@@ -207,6 +207,17 @@ class ApiProviderBackendTests(unittest.TestCase):
             with self.assertRaises(ModelError):
                 self.backend.basalt_activity(cid, "local-model")
 
+    def test_connection_check_without_refresh_does_not_contact_the_provider(self):
+        connection_id = self.backend.probe({"preset": "custom", "base_url": self.base_url})["connection"]["id"]
+        requests = len(_FakeApiHandler.requests)
+        result = self.backend.list_models(connection_id, refresh=False)
+        self.assertEqual(result["connection"]["id"], connection_id)
+        self.assertEqual(len(_FakeApiHandler.requests), requests)
+        self.backend.disconnect(connection_id)
+        with self.assertRaises(ModelError) as raised:
+            self.backend.list_models(connection_id, refresh=False)
+        self.assertEqual(raised.exception.code, "API_CONNECTION_EXPIRED")
+
     def test_basalt_queue_status_does_not_probe_unrelated_providers(self):
         connection = self._connection()
         self.assertFalse(self.backend._model_info(connection, "manual")["basalt_status"])
