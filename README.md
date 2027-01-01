@@ -20,7 +20,7 @@ Click **Generate** or **Refine** while ComfyUI is rendering. Writer adds one job
 
 Keep the browser connected until the result arrives. Writer accepts one outstanding request at a time. Use **Cancel** in Writer or remove its pending job in ComfyUI. Queue history contains a one-use identifier. To retry, submit from Writer again. No workflow edits are required.
 
-Auto VRAM can defer ComfyUI model release until the Writer job starts. Basalt retains its own residency policy. Like other separate workflows, a Writer job can cause ComfyUI to evict cached node outputs, depending on cache settings.
+A Writer job holds its queue position without running as a workflow. ComfyUI keeps the cached node outputs and loaded models of the previous workflow. With Auto VRAM enabled, a Direct GGUF, local Ollama or External llama.cpp request still releases ComfyUI models when its job starts. Basalt retains its own residency policy.
 
 ## Image Conveyor batches
 

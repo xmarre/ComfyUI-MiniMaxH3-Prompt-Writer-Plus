@@ -1025,6 +1025,7 @@ async def _generate_continuum(
 
 
 routes = PromptServer.instance.routes
+writer_queue.install(getattr(PromptServer.instance, "prompt_queue", None))
 briefs.register(routes, ROUTE_PREFIX)
 
 
