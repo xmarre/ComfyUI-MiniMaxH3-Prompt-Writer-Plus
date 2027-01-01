@@ -1,5 +1,17 @@
 # Changelog
 
+## Unreleased
+
+- Reconnect keyless Custom API providers automatically after a ComfyUI or server restart. An unavailable provider no longer causes Writer to select and save a local model.
+
+- Keep active workflow reference images attached to Writer media automatically. Changed, moved and removed images update while Writer is open and before each Continuum request.
+
+- Queue generation and refinement through ComfyUI. Pending Writer requests can be cancelled without interrupting the active render. Writer jobs leave ComfyUI's cached node outputs and loaded models in place.
+
+- Wait for a detected Basalt server and ComfyUI to finish active work at Conveyor batch boundaries. Preserve server residency and prevent background startup from silently selecting a local model for a disconnected API session.
+
+- Added Image Conveyor batch generation with per-run, verified State Manager writes for single prompts and Continuum sequences.
+
 ## 0.5.0 - 2026-12-29
 
 ### Features

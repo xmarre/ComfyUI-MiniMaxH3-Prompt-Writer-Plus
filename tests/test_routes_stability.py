@@ -143,6 +143,17 @@ class RouteStabilityTests(unittest.IsolatedAsyncioTestCase):
             "model_id": "ollama::test-model",
         }
 
+    async def test_queue_status_reports_server_activity_and_device_memory(self):
+        with (
+            patch.object(routes.API_PROVIDER_BACKEND, "basalt_activity", return_value={"busy": True}) as read,
+            patch.object(routes, "comfyui_runtime_snapshot", return_value={"available": True, "queue_running": 1}),
+            patch.object(routes, "gpu_memory_snapshot", return_value={"free_mb": 1500}),
+        ):
+            response = await routes.api_queue_status(_Request(body={"connection_id": "conn", "model_id": "writer"}))
+        read.assert_called_once_with("conn", "writer")
+        self.assertEqual(self.payload(response), {"busy": True, "gpu_memory": {"free_mb": 1500},
+                                                 "comfyui": {"available": True, "queue_running": 1}})
+
     async def test_status_exposes_read_only_comfy_state_and_all_ollama_residency_targets(self):
         direct = {"loaded": False, "loaded_model_id": None}
         ollama = {"ollama_running": False, "writer_retained_models": []}
@@ -288,6 +299,104 @@ class RouteStabilityTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(response.status, 404)
         self.assertEqual(self.payload(response)["error"]["code"], "MODEL_NOT_FOUND")
         resolve_model.assert_awaited_once()
+
+    async def test_cancel_or_remove_queued_writer_before_model_resolution(self):
+        for action in ("cancel", "clear", "disconnect"):
+            with self.subTest(action=action):
+                pending = []
+                queue = MagicMock()
+                queue.put.side_effect = pending.append
+                queue.get_current_queue_volatile.side_effect = lambda: ([(0, "video")], pending[:])
+                queue.delete_queue_item.side_effect = lambda matches: pending.__setitem__(
+                    slice(None), [item for item in pending if not matches(item)]
+                )
+                server = types.SimpleNamespace(prompt_queue=queue, number=12)
+                with (
+                    patch.object(routes.PromptServer, "instance", server),
+                    patch.object(routes, "assemble_request", return_value={}),
+                    patch.object(routes, "_resolve_model") as resolve,
+                ):
+                    task = asyncio.create_task(routes.generate(_Request(body=self.generation_body("private brief"))))
+                    await asyncio.sleep(0)
+                    self.assertEqual(routes.STATE["phase"], "queued")
+                    self.assertEqual(pending[0][0], 12)
+                    self.assertEqual(server.number, 13)
+                    self.assertNotIn("private brief", str(pending))
+                    if action == "clear":
+                        pending.clear()
+                    elif action == "cancel":
+                        await routes.cancel(_Request())
+                    else:
+                        task.cancel()
+                    if action == "disconnect":
+                        with self.assertRaises(asyncio.CancelledError):
+                            await task
+                    else:
+                        self.assertEqual((await asyncio.wait_for(task, 2)).status, 499)
+                    resolve.assert_not_called()
+                    queue.interrupt_prompt.assert_not_called()
+                    self.assertFalse(pending)
+                    self.assertIsNone(routes.STATE["active_request_id"])
+
+    async def test_queue_turn_spans_worker_cleanup_and_cannot_be_replayed(self):
+        queue = MagicMock()
+        server = types.SimpleNamespace(prompt_queue=queue, number=3)
+        queue.get_current_queue_volatile.side_effect = lambda: ([queue.put.call_args.args[0]], [])
+        mm = MagicMock()
+        mm.processing_interrupted.return_value = False
+        mm.loaded_models.return_value = ["model"]
+        context = types.SimpleNamespace(prompt_id=None)
+        modules = {
+            "comfy": types.SimpleNamespace(model_management=mm),
+            "comfy_execution.utils": types.SimpleNamespace(get_executing_context=lambda: context),
+        }
+        backend = MagicMock(manages_gpu_memory=False)
+        backend.preflight.return_value = dict(context_profile="standard", context_tokens=16384,
+                                              kv_cache="q8", max_output_tokens=2048)
+        started = threading.Event()
+        stop = threading.Event()
+
+        def generate(*args, **kwargs):
+            started.set()
+            stop.wait(3)
+            return {"prompt": "unused"}
+
+        backend.generate.side_effect = generate
+        body = dict(self.generation_body("private brief"), queue_release_models=True)
+        model = dict(id="test", name="Test", family="test", format="test")
+        with (
+            patch.dict(sys.modules, modules),
+            patch.object(routes.PromptServer, "instance", server),
+            patch.object(routes, "assemble_request", return_value={"input": body}),
+            patch.object(routes, "_resolve_model", return_value=model) as resolve,
+            patch.dict(routes.BACKENDS, {"test": backend}),
+        ):
+            task = asyncio.create_task(routes.generate(_Request(body=body)))
+            await asyncio.sleep(0)
+            item = queue.put.call_args.args[0]
+            ticket = item[2]["1"]["inputs"]["ticket"]
+            resolve.assert_not_called()
+            mm.unload_all_models.assert_not_called()
+            node = routes.writer_queue.WriterRequest()
+            with self.assertRaisesRegex(RuntimeError, "Expired"):
+                node.run(ticket)
+            context.prompt_id = item[1]
+            worker = asyncio.create_task(asyncio.to_thread(node.run, ticket))
+            try:
+                self.assertTrue(await asyncio.to_thread(started.wait, 2))
+                mm.unload_all_models.assert_called_once()
+                task.cancel()
+                await asyncio.sleep(0)
+                self.assertFalse(worker.done())
+                backend.cancel.assert_called_once()
+            finally:
+                stop.set()
+            with self.assertRaises(asyncio.CancelledError):
+                await task
+            with self.assertRaisesRegex(RuntimeError, "stopped"):
+                await asyncio.wait_for(worker, 2)
+            with self.assertRaisesRegex(RuntimeError, "Expired"):
+                node.run(ticket)
 
     async def test_generate_claims_busy_state_before_model_resolution_awaits(self):
         body = self.generation_body("Use <Video 1>.")

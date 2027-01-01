@@ -25,6 +25,12 @@ The API provider path is not tied to Gemma 4. You can choose another multimodal 
 
 Model availability, pricing, quotas, rate limits, and input support belong to the provider and selected model. Check the policy and pricing links shown in Settings.
 
+### Automatic reconnection
+
+A Custom endpoint that connects without an API key reconnects automatically. Writer uses the saved base URL and Model ID when it opens, after a ComfyUI restart, and before queue preparation. It retries while the server is unavailable and does not select another model in the meantime. **Disconnect**, or choosing another provider, stops the retries.
+
+API keys are never saved. Connect again after a ComfyUI restart when the endpoint uses a key.
+
 ## Gemini Thinking
 
 Gemini supports these Writer levels:

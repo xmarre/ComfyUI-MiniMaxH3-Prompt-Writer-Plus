@@ -524,6 +524,26 @@ class ApiProviderBackend:
             return {str(item).lower() for item in value}
         return None
 
+    def basalt_activity(self, connection_id: str, model_id: str) -> dict[str, Any]:
+        """Read only the selected server's activity. Never change its model lifecycle."""
+        connection = self._get_connection(connection_id)
+        if not any(model.get("basalt_status") and model["remote_model"] == model_id
+                   for model in connection.models):
+            raise ModelError("API_MODEL_NOT_FOUND", "Reconnect the selected Basalt model in Prompt Writer.")
+        status, _ = self._request_json(connection, "GET", "/v1/status")
+        if status.get("service") != "basalt":
+            raise ModelError("API_RESPONSE_INVALID", "Could not verify Basalt server activity.")
+        activity = status.get("activity") or {}
+        running = activity.get("in_flight") if isinstance(activity, dict) else None
+        if type(running) is not int or running < 0:
+            raise ModelError("API_RESPONSE_INVALID", "Basalt did not report active request count.")
+        # Multi-model servers report per-model queues in addition to the shown model.
+        busy = running > 0 or bool(status.get("loading") or status.get("swap"))
+        for row in status.get("models") or []:
+            if isinstance(row, dict):
+                busy = busy or bool(row.get("running") or row.get("queued"))
+        return {"busy": busy, "asleep": status.get("asleep") if status.get("model") == model_id else None}
+
     def _model_info(self, connection: ApiConnection, entry: dict[str, Any] | str) -> dict[str, Any]:
         if isinstance(entry, str):
             item: dict[str, Any] = {"id": entry}
@@ -532,6 +552,8 @@ class ApiProviderBackend:
         model_id = str(item.get("id") or item.get("name") or "").strip()
         if not model_id:
             raise ModelError("API_MODEL_NOT_FOUND", "The provider returned an unnamed model.")
+        endpoint = urlsplit(connection.base_url)
+        host = endpoint.hostname or ""
         modalities = self._model_modalities(item)
         if modalities is not None:
             images = "image" in modalities
@@ -569,6 +591,8 @@ class ApiProviderBackend:
             "externally_managed": True,
             "api_connection_id": connection.id,
             "api_preset": connection.preset,
+            "basalt_status": (connection.preset == "custom" and item.get("owned_by") == "basalt"
+                              and endpoint.path.rstrip("/") == "/v1" and (_is_loopback(host) or _is_private_lan(host))),
             "api_compatibility_profile": connection.compatibility_profile,
             "endpoint": connection.base_url,
             "remote_model": model_id,

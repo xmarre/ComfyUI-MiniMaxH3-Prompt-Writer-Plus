@@ -1339,7 +1339,27 @@ function editableSequenceTextSource(node) {
   return null;
 }
 
-export function connectedSequenceTextSource(graph, sampler) {
+export function managedPositiveSources(graph) {
+  return (graph?._nodes || []).filter(node =>
+    STATE_MANAGER_TEXT_BOX_NODE_IDS.has(nodeClassId(node)) &&
+    ![NODE_MODE_NEVER, NODE_MODE_BYPASS].includes(Number(node.mode)) &&
+    widget(node, "role")?.value === "positive" &&
+    node.outputs?.[0]?.links?.length
+  ).map(node => managedTextSource(graph, editableSequenceTextSource(node)))
+    .filter(source => source?.status === "managed_source");
+}
+
+function managedTextSource(graph, source) {
+  if (source?.status !== "managed_source") return source;
+  const link = graphLink(graph, source.state_control_link);
+  const manager = link ? graphNode(graph, link.origin_id) : null;
+  if (!manager || !STATE_MANAGER_NODE_IDS.has(nodeClassId(manager)) || Number(link.origin_slot) !== 7) {
+    return { status: "managed_source_unavailable", node: source.node, reason: "invalid_state_manager_owner" };
+  }
+  return { ...source, manager };
+}
+
+export function connectedSequenceTextSource(graph, sampler, { queueWriter = false } = {}) {
   const input = (sampler?.inputs || []).find((candidate) => candidate?.name === "sequence_prompt");
   if (!input || input.link == null) return { status: "unconnected" };
   let link = graphLink(graph, input.link);
@@ -1357,20 +1377,14 @@ export function connectedSequenceTextSource(graph, sampler) {
     const sourceResult = Number(link.origin_slot) === 0
       ? editableSequenceTextSource(source)
       : null;
-    if (sourceResult) {
-      if (sourceResult.status === "managed_source") {
-        const stateLink = graphLink(graph, sourceResult.state_control_link);
-        const manager = stateLink ? graphNode(graph, stateLink.origin_id) : null;
-        if (
-          !manager
-          || !STATE_MANAGER_NODE_IDS.has(nodeClassId(manager))
-          || Number(stateLink.origin_slot) !== 7
-        ) {
-          return { status: "managed_source_unavailable", node: source, reason: "invalid_state_manager_owner" };
-        }
-        return { ...sourceResult, manager };
-      }
-      return sourceResult;
+    if (sourceResult) return managedTextSource(graph, sourceResult);
+    // Queue writes target the raw input. The expanded output remains a
+    // normal STRING, with no claim of verified downstream provenance.
+    if (queueWriter && nodeClassId(source) === "Krea2SemanticPrompt" &&
+        Number(link.origin_slot) === 0 && source.outputs?.[0]?.name === "expanded_text") {
+      const text = source.inputs?.find(candidate => candidate.name === "text");
+      link = graphLink(graph, text?.link);
+      continue;
     }
     // Managed provenance is only defined through the audited Impact
     // Wildcard Processor STRING output 0. Do not traverse arbitrary one-in/one-out
@@ -1503,7 +1517,7 @@ function managedGeometryViolation(settings, limits) {
   return violations;
 }
 
-export function applySequenceToContinuum(app, sampler, sequenceState, { syncSettings = false, mode = null } = {}) {
+export function applySequenceToContinuum(app, sampler, sequenceState, { syncSettings = false, mode = null, queueWriter = false } = {}) {
   if (!isCompatibleContinuumSampler(sampler)) return { status: "incompatible_sampler" };
   const settings = normalizeContinuumSettings(sequenceState?.settings || {});
   const preamble = typeof sequenceState?.preamble === "string"
@@ -1559,7 +1573,7 @@ export function applySequenceToContinuum(app, sampler, sequenceState, { syncSett
     };
   }
 
-  const source = connectedSequenceTextSource(app?.graph, sampler);
+  const source = connectedSequenceTextSource(app?.graph, sampler, { queueWriter });
   if (source.status === "managed_source") {
     const consumer_limits = continuumConsumerLimits(sampler);
     const consumer_violations = managedGeometryViolation(settings, consumer_limits);

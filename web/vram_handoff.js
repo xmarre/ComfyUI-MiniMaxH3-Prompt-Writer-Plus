@@ -197,3 +197,28 @@ export function installVramHandoff(app, handlers) {
   app.queuePrompt = state.wrapper;
   return true;
 }
+
+// A completed stream can precede server-side cleanup. Sample the shared
+// device after the server drains, without changing its residency policy.
+export async function waitForConveyorIdle({
+  read, check, after, sleep = wait, pollIntervalMs = 500, stableToleranceMb = 64,
+}) {
+  let previous = null;
+  for (;;) {
+    check();
+    const status = await read();
+    check();
+    if (status.comfyui?.available !== true || typeof status.busy !== "boolean") {
+      throw handoffError("QUEUE_STATUS_UNAVAILABLE", "Cannot verify ComfyUI and Basalt activity.");
+    }
+    if (status.busy || comfyQueueIsBusy(status)) {
+      previous = null;
+    } else {
+      const free = status.gpu_memory?.free_mb;
+      if (!after || !Number.isFinite(free) ||
+          (previous != null && Math.abs(free - previous) <= stableToleranceMb)) return status;
+      previous = free;
+    }
+    await sleep(pollIntervalMs);
+  }
+}

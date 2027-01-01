@@ -47,7 +47,12 @@ class _FakeApiHandler(BaseHTTPRequestHandler):
 
     def do_GET(self):
         type(self).requests.append(("GET", self.path, dict(self.headers), None))
-        if self.path == "/v1/models":
+        if self.path == "/v1/status":
+            self._json({"service": "basalt", "model": "local-model", "activity": {"in_flight": 0},
+                        "loading": False, "asleep": False})
+        elif self.path == "/v1/models" and getattr(type(self), "basalt", False):
+            self._json({"data": [{"id": "local-model", "owned_by": "basalt"}]})
+        elif self.path == "/v1/models":
             self._json({
                 "data": [
                     {
@@ -183,6 +188,42 @@ class ApiProviderBackendTests(unittest.TestCase):
             reasoning_effort=kwargs.get("reasoning_effort", "minimal"),
             compatibility_profile=kwargs.get("compatibility_profile", "generic"),
         )
+
+    def test_basalt_queue_poll_is_read_only_and_scoped_to_discovered_model(self):
+        with patch.object(_FakeApiHandler, "basalt", True, create=True):
+            result = self.backend.probe({"preset": "custom", "base_url": self.base_url})
+        cid = result["connection"]["id"]
+        self.assertTrue(result["models"][0]["basalt_status"])
+        self.assertEqual(self.backend.basalt_activity(cid, "local-model"), {"busy": False, "asleep": False})
+        with self.assertRaises(ModelError):
+            self.backend.basalt_activity(cid, "other")
+        self.assertEqual(_FakeApiHandler.requests[-1][:2], ("GET", "/v1/status"))
+        self.assertTrue(all(r[0] == "GET" for r in _FakeApiHandler.requests))
+        with patch.object(self.backend, "_request_json", return_value=({
+            "service": "basalt", "activity": {"in_flight": 0}, "models": [{"queued": 1}],
+        }, {})):
+            self.assertTrue(self.backend.basalt_activity(cid, "local-model")["busy"])
+        with patch.object(self.backend, "_request_json", return_value=({"service": "basalt"}, {})):
+            with self.assertRaises(ModelError):
+                self.backend.basalt_activity(cid, "local-model")
+
+    def test_connection_check_without_refresh_does_not_contact_the_provider(self):
+        connection_id = self.backend.probe({"preset": "custom", "base_url": self.base_url})["connection"]["id"]
+        requests = len(_FakeApiHandler.requests)
+        result = self.backend.list_models(connection_id, refresh=False)
+        self.assertEqual(result["connection"]["id"], connection_id)
+        self.assertEqual(len(_FakeApiHandler.requests), requests)
+        self.backend.disconnect(connection_id)
+        with self.assertRaises(ModelError) as raised:
+            self.backend.list_models(connection_id, refresh=False)
+        self.assertEqual(raised.exception.code, "API_CONNECTION_EXPIRED")
+
+    def test_basalt_queue_status_does_not_probe_unrelated_providers(self):
+        connection = self._connection()
+        self.assertFalse(self.backend._model_info(connection, "manual")["basalt_status"])
+        connection.base_url = "https://example.org/v1"
+        row = {"id": "local-model", "owned_by": "basalt"}
+        self.assertFalse(self.backend._model_info(connection, row)["basalt_status"])
 
     def test_custom_url_accepts_loopback_and_private_lan_http_but_requires_https_for_public_hosts(self):
         self.assertEqual(normalize_api_base_url("custom", self.base_url), self.base_url)

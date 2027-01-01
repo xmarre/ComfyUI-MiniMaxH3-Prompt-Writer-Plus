@@ -15,7 +15,7 @@ from uuid import uuid4
 from aiohttp import web
 from server import PromptServer
 
-from . import briefs
+from . import briefs, writer_queue
 from .assembly import AssemblyError, assemble_lyrics_request, assemble_refinement, assemble_request
 from .catalog import discover_models_with_diagnostics, find_model, model_setup_catalog
 from .comfy_state import comfyui_runtime_snapshot
@@ -256,9 +256,15 @@ def _cancel_when_client_disconnects(handler: Callable[..., Any]) -> Callable[...
                     _cancel_active_request(claimed)
 
         watcher = asyncio.create_task(watch())
+        success = False
         try:
-            return await handler(request)
+            response = await handler(request)
+            success = response.status < 400
+            return response
         finally:
+            for request_id in claimed:
+                _release_generation_request(request_id)
+                writer_queue.finish(request_id, success)
             watcher.cancel()
             CLAIMED_REQUEST_IDS.reset(token)
 
@@ -457,6 +463,20 @@ async def _prepare_generation_runtime(
     assembled: dict[str, Any],
     request_id: str,
 ) -> tuple[dict[str, Any], Any, dict[str, Any]]:
+    server = PromptServer.instance
+    if getattr(server, "prompt_queue", None) is not None:
+        _set_request_phase(request_id, "queued")
+        try:
+            await writer_queue.acquire(
+                server, request_id, lambda: _request_cancelled(request_id),
+                lambda: _cancel_active_request([request_id]),
+                release_models=body.get("queue_release_models") is True,
+            )
+        except writer_queue.QueueCancelled:
+            raise ModelError("GENERATION_CANCELLED", "Queued Writer request cancelled.") from None
+        except Exception as error:
+            raise ModelError("WRITER_QUEUE_FAILED", str(error)) from error
+        _set_request_phase(request_id, "preparing")
     model = await _resolve_model(body)
     if model is None:
         raise ModelError("MODEL_NOT_FOUND", "The selected prompt model was not found.")
@@ -1005,6 +1025,7 @@ async def _generate_continuum(
 
 
 routes = PromptServer.instance.routes
+writer_queue.install(getattr(PromptServer.instance, "prompt_queue", None))
 briefs.register(routes, ROUTE_PREFIX)
 
 
@@ -1130,10 +1151,28 @@ async def get_api_provider_models(request: web.Request) -> web.Response:
     if not connection_id:
         return _error("INVALID_REQUEST", "A provider connection ID is required.", status=400)
     try:
-        result = await asyncio.to_thread(API_PROVIDER_BACKEND.list_models, connection_id)
+        result = await asyncio.to_thread(
+            API_PROVIDER_BACKEND.list_models, connection_id, refresh=body.get("refresh") is not False,
+        )
     except ModelError as error:
         return _error(error.code, error.message, status=_model_error_status(error), details=error.details)
     return web.json_response(result)
+
+
+@routes.post(f"{ROUTE_PREFIX}/api-provider/queue-status")
+async def api_queue_status(request: web.Request) -> web.Response:
+    body = await _json_body(request) or {}
+    try:
+        activity = await asyncio.to_thread(
+            API_PROVIDER_BACKEND.basalt_activity, str(body.get("connection_id") or ""), str(body.get("model_id") or ""),
+        )
+    except ModelError as error:
+        return _error(error.code, error.message, status=_model_error_status(error), details=error.details)
+    return web.json_response({
+        **activity,
+        "comfyui": comfyui_runtime_snapshot(getattr(PromptServer.instance, "prompt_queue", None)),
+        "gpu_memory": gpu_memory_snapshot(),
+    })
 
 
 @routes.post(f"{ROUTE_PREFIX}/api-provider/disconnect")
