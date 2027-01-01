@@ -3,6 +3,8 @@ import { readApiResponse } from "./response.js";
 
 const PREFIX = "/h3studio";
 
+export const onComfyReconnected = (listener) => api.addEventListener("reconnected", listener);
+
 async function request(path, options) {
   // ComfyUI frontends with a default request limit end a request after 60 seconds.
   // Generation takes longer, and the backend has its own limits. Other versions ignore the option.
@@ -27,7 +29,7 @@ export const probeExternalServer = (payload) => post("/external-server/probe", p
 export const getOllamaStatus = (host = null) => request(`/ollama/status${ollamaQuery("host", host)}`);
 export const getApiProviderPresets = () => request("/api-provider/presets");
 export const probeApiProvider = (payload) => post("/api-provider/probe", payload);
-export const getApiProviderModels = (connectionId) => post("/api-provider/models", { connection_id: connectionId });
+export const getApiProviderModels = (connectionId, { refresh = true } = {}) => post("/api-provider/models", { connection_id: connectionId, refresh });
 export const getApiQueueStatus = model => post("/api-provider/queue-status", {
   connection_id: model.api_connection_id, model_id: model.remote_model,
 });

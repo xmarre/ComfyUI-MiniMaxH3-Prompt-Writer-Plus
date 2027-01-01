@@ -1,7 +1,8 @@
 import { prepareWriterBatch } from "./queue_writer.js";
+import { createProviderAutoConnect, planWorkflowImageSync, PROVIDER_RETRY_MS, providerProbeRequest, workflowImageOrder, workflowImageSignature } from "./auto_sync.js";
 import { openBriefLibrary } from "./brief_library.js";
 import { app } from "/scripts/app.js";
-import { getApiQueueStatus, cancel, clearMedia, diagnoseGGUFRuntime, disconnectApiProvider, fetchComfyImageFile, freeComfyVram, generate, getApiProviderModels, getApiProviderPresets, getGuides, getModels, getOllamaStatus, getStatus, getSystemPrompt, materializeWorkflowImage, probeApiProvider, probeExternalServer, refine, removeMedia, reorderMedia, resampleMedia, unloadModel, uploadMedia } from "./api/h3studio.js";
+import { getApiQueueStatus, cancel, clearMedia, diagnoseGGUFRuntime, disconnectApiProvider, fetchComfyImageFile, freeComfyVram, generate, getApiProviderModels, getApiProviderPresets, getGuides, getModels, getOllamaStatus, getStatus, getSystemPrompt, listMedia, materializeWorkflowImage, onComfyReconnected, probeApiProvider, probeExternalServer, refine, removeMedia, reorderMedia, resampleMedia, unloadModel, uploadMedia } from "./api/h3studio.js";
 import { availableReferenceTags, comfyVramIsAlreadyEmpty, createSessionId, fileCountFromDataTransfer, insertReferenceAtCaret, isChoiceMenuInteraction, isGuideMenuInteraction, isRuntimeMenuInteraction, moveOntoTarget, replacementTargetForFileDrop, replaceEventListener, vramReleaseReachedTarget } from "./compat.js";
 import {
   applySequenceToContinuum,
@@ -47,6 +48,7 @@ import {
   saveUserPreferences,
   restoredModelAfterDiscovery,
   selectModelState,
+  canAutoConnectProvider,
 } from "./studio_state.js";
 import { waitForConveyorIdle, autoVramControlMarkup, createVramHandoffCoordinator, installVramHandoff, isLocalOllamaHost, releaseComfyVramWhenIdle, unloadWriterModels } from "./vram_handoff.js";
 
@@ -478,7 +480,9 @@ function renderWorkflowReferencePanel() {
     ? `<button type="button" class="h3ps-secondary-button h3ps-workflow-add-all" data-workflow-ref-add-all ${!actionable.length || studio.workflowReferenceImportBusy ? "disabled" : ""}>${actionable.length ? `Add active workflow refs (${actionable.length})` : "Active refs added"}</button>`
     : "";
   const detail = candidates.length
-    ? `${candidates.length} active image conditioning input${candidates.length === 1 ? "" : "s"} on the selected sampler. Add stable images here so the prompt model can actually inspect them.`
+    ? `${candidates.length} active image conditioning input${candidates.length === 1 ? "" : "s"} on the selected sampler. ${modelAcceptsWorkflowImages(studio.selectedModel)
+      ? "Stable images are added and kept in workflow order automatically."
+      : "The selected model does not report image input, so images are not added automatically."}`
     : "The selected sampler currently has no active image conditioning inputs.";
 
   const rows = candidates.map((candidate, index) => {
@@ -520,80 +524,190 @@ function renderWorkflowReferencePanel() {
   return `${header(detail, addAll)}<div class="h3ps-workflow-reference-list">${rows || '<p class="h3ps-workflow-reference-empty">No active workflow image slots.</p>'}</div></section>`;
 }
 
+// The user removed or replaced this image. Keep its workflow source out until
+// the source leaves the workflow or the user adds it again.
 function forgetWorkflowReferenceAsset(assetId) {
   for (const [key, binding] of Object.entries(studio.workflowReferenceBindings || {})) {
-    if (String(binding?.asset_id ?? "") === String(assetId ?? "")) delete studio.workflowReferenceBindings[key];
+    if (String(binding?.asset_id ?? "") !== String(assetId ?? "")) continue;
+    if (binding.source_identity != null) studio.workflowReferenceDismissed.add(binding.source_identity);
+    delete studio.workflowReferenceBindings[key];
   }
 }
 
-async function importWorkflowReferenceCandidates(candidates) {
-  if (studio.workflowReferenceImportBusy || !Array.isArray(candidates) || !candidates.length) return;
-  const actionable = candidates.filter((candidate) => {
-    if (!candidate?.importable || !candidate.file) return false;
-    return workflowBindingStatus(candidate).state !== "current";
-  });
-  if (!actionable.length) {
-    showToast("Workflow references are current", "All importable active workflow images are already visible to the prompt model.");
-    return;
-  }
+/** Run media changes one at a time. A late response must not restore an older asset list. */
+function withMediaLock(task) {
+  const run = studio.mediaTask.then(task);
+  studio.mediaTask = run.catch(() => {});
+  return run;
+}
 
-  const referenceImages = studio.assets.filter((asset) => asset.mode === "Reference" && asset.type === "image").length;
-  const additions = actionable.filter((candidate) => !workflowBindingStatus(candidate).asset).length;
-  if (referenceImages + additions > 9) {
-    showToast(
-      "Reference image limit reached",
-      `Adding these workflow references would require ${referenceImages + additions} images, but Reference mode accepts at most 9. Remove unused analysis images first.`,
-    );
-    return;
-  }
-
-  studio.workflowReferenceImportBusy = true;
+/** Adopt the backend asset list. A ComfyUI restart or an expired session removes its media. */
+async function reconcileMedia() {
+  const { assets } = await listMedia(studio.sessionId);
+  const stored = new Set(assets.map((asset) => String(asset.id)));
+  const lost = studio.assets.filter((asset) => !stored.has(String(asset.id)));
+  if (!lost.length) return;
+  const bound = new Set(Object.values(studio.workflowReferenceBindings).map((binding) => String(binding.asset_id)));
+  studio.assets = assets;
   renderMedia(studio.mode);
-  let imported = 0;
-  try {
-    for (const candidate of actionable) {
-      const before = workflowBindingStatus(candidate);
-      const file = await fetchComfyImageFile(candidate.file, candidate.file.filename);
-      const replaceAssetId = before.asset?.id || null;
-      const result = candidate.materialization_plan
-        ? await materializeWorkflowImage(
-          studio.sessionId,
-          "Reference",
-          file,
-          candidate.materialization_plan,
-          replaceAssetId,
-        )
-        : await uploadMedia(studio.sessionId, "Reference", [file], replaceAssetId);
-      let assetId = replaceAssetId;
-      if (replaceAssetId) {
-        studio.assets = result.assets;
-      } else {
-        const added = result.assets?.[0];
-        if (!added?.id) throw new Error("Writer did not return the imported workflow image asset.");
-        studio.assets = [...studio.assets, ...result.assets];
-        assetId = added.id;
-      }
-      studio.workflowReferenceBindings[candidate.key] = {
-        asset_id: assetId,
-        source_identity: candidate.source_identity ?? null,
-        label: candidate.label,
-        input_name: candidate.input_name,
-      };
-      imported += 1;
-    }
-    showToast(
-      "Workflow references added",
-      `${imported} active workflow image${imported === 1 ? "" : "s"} ${imported === 1 ? "is" : "are"} now visible to the prompt model and bound to the matching downstream conditioning slot${imported === 1 ? "" : "s"}.`,
-      null,
-      null,
-      { durationMs: 5200 },
-    );
-  } catch (error) {
-    showToast(error.code || "Workflow reference import failed", error.message, error.details);
-  } finally {
-    studio.workflowReferenceImportBusy = false;
+  if (lost.some((asset) => !bound.has(String(asset.id)))) {
+    showToast("Media session ended", "ComfyUI no longer has the uploaded files. Add them again.");
+  }
+}
+
+async function importWorkflowImage(candidate, replaceAssetId) {
+  const file = await fetchComfyImageFile(candidate.file, candidate.file.filename);
+  const result = candidate.materialization_plan
+    ? await materializeWorkflowImage(studio.sessionId, "Reference", file, candidate.materialization_plan, replaceAssetId)
+    : await uploadMedia(studio.sessionId, "Reference", [file], replaceAssetId);
+  if (replaceAssetId) {
+    studio.assets = result.assets;
+    return replaceAssetId;
+  }
+  const added = result.assets?.[0];
+  if (!added?.id) throw new Error("Writer did not return the imported workflow image asset.");
+  studio.assets = [...studio.assets, ...result.assets];
+  return added.id;
+}
+
+/** Match Writer media to the active workflow images. Call it with the media lock held. */
+async function applyWorkflowReferenceSync() {
+  const { status, candidates } = workflowReferenceState();
+  if (status !== "ready") return { skipped: 0, error: null };
+  await reconcileMedia();
+  const identities = new Set(candidates.map((candidate) => candidate.source_identity));
+  for (const identity of studio.workflowReferenceDismissed) {
+    if (!identities.has(identity)) studio.workflowReferenceDismissed.delete(identity);
+  }
+  const signature = workflowImageSignature(candidates);
+  const previous = studio.workflowReferenceBindings;
+  const plan = planWorkflowImageSync(candidates, previous, studio.assets, studio.workflowReferenceDismissed);
+  const bindings = { ...plan.bindings };
+  // Images that left the workflow stay marked as automatic until they are removed.
+  const unused = new Map();
+  for (const assetId of plan.removals) {
+    const source = Object.values(previous).find((binding) => String(binding.asset_id) === assetId);
+    unused.set(assetId, `unused:${assetId}`);
+    bindings[`unused:${assetId}`] = source;
+  }
+  studio.workflowReferenceBindings = bindings;
+  const changed = plan.uploads.length + plan.removals.length > 0;
+  if (changed) {
+    studio.workflowReferenceImportBusy = true;
     renderMedia(studio.mode);
   }
+  let error = null;
+  try {
+    for (const candidate of plan.uploads) {
+      try {
+        const replaceAssetId = unused.keys().next().value ?? null;
+        const assetId = await importWorkflowImage(candidate, replaceAssetId);
+        if (replaceAssetId) {
+          delete bindings[unused.get(replaceAssetId)];
+          unused.delete(replaceAssetId);
+        }
+        bindings[candidate.key] = {
+          asset_id: assetId,
+          source_identity: candidate.source_identity ?? null,
+          label: candidate.label,
+          input_name: candidate.input_name,
+        };
+      } catch (failure) {
+        error ||= failure;
+      }
+    }
+    for (const [assetId, key] of unused) {
+      studio.assets = (await removeMedia(studio.sessionId, assetId)).assets;
+      delete bindings[key];
+    }
+    // Keep a manual order until the workflow changes.
+    const order = changed || signature !== studio.workflowReferenceSignature
+      ? workflowImageOrder(candidates, bindings, studio.assets)
+      : null;
+    if (order) studio.assets = (await reorderMedia(studio.sessionId, "Reference", order)).assets;
+  } catch (failure) {
+    error ||= failure;
+  } finally {
+    studio.workflowReferenceImportBusy = false;
+    if (!error) studio.workflowReferenceSignature = signature;
+    renderMedia(studio.mode);
+  }
+  return { skipped: plan.skipped, error };
+}
+
+function workflowReferenceLimitToast(skipped) {
+  showToast(
+    "Reference image limit reached",
+    `${skipped} active workflow image${skipped === 1 ? " was" : "s were"} not added. Reference mode accepts at most 9 images and 12 files. Remove unused analysis media first.`,
+  );
+}
+
+async function importWorkflowReferenceCandidates(candidates) {
+  if (studio.requestBusy || studio.workflowReferenceImportBusy || !candidates.length) return;
+  for (const candidate of candidates) studio.workflowReferenceDismissed.delete(candidate.source_identity);
+  const result = await withMediaLock(applyWorkflowReferenceSync).catch((error) => ({ skipped: 0, error }));
+  if (result.error) showToast(result.error.code || "Workflow reference import failed", result.error.message, result.error.details);
+  else if (result.skipped) workflowReferenceLimitToast(result.skipped);
+  else showToast("Workflow references are current", "All importable active workflow images are visible to the prompt model.");
+}
+
+/** Basalt does not report image support. Its undeclared capability is unknown, not text only. */
+function modelAcceptsWorkflowImages(model) {
+  return model?.capabilities?.images !== false
+    || (model.basalt_status === true && model.capability_source === "user_declared");
+}
+
+/** Automatic image import must not put a text-only model in an unavailable mode. */
+function workflowReferenceSyncApplies() {
+  return Boolean(studio.selectedModel)
+    && modelAcceptsWorkflowImages(studio.selectedModel)
+    && workflowReferenceState().status === "ready";
+}
+
+/** Make the Writer images current before a request. Return false when the request must stop. */
+async function syncWorkflowReferencesForRequest() {
+  if (studio.referenceSyncPending) return false;
+  if (!workflowReferenceSyncApplies()) return true;
+  studio.referenceSyncPending = true;
+  try {
+    const { skipped, error } = await withMediaLock(applyWorkflowReferenceSync);
+    if (error) throw error;
+    if (skipped) workflowReferenceLimitToast(skipped);
+    return !studio.requestBusy;
+  } catch (error) {
+    showToast("Workflow images could not be updated", error.message, error.details);
+    return false;
+  } finally {
+    studio.referenceSyncPending = false;
+  }
+}
+
+/** Follow workflow image changes while the Writer window is open. */
+function watchWorkflowReferences() {
+  if (!studio.root.classList.contains("is-open") || studio.requestBusy || studio.draggedAssetId
+      || studio.referenceSyncPending || studio.workflowReferenceImportBusy || Date.now() < studio.workflowReferenceRetryAt) return;
+  const state = workflowReferenceState();
+  const observed = `${state.status}:${workflowImageSignature(state.candidates)}`;
+  // Wait for a stable state. Graph loading and slot drags pass through partial states.
+  if (observed !== studio.workflowReferenceObserved) {
+    studio.workflowReferenceObserved = observed;
+    studio.workflowReferenceSettled = false;
+    return;
+  }
+  const applies = workflowReferenceSyncApplies();
+  if (studio.workflowReferenceSettled && studio.workflowReferenceSettled === `${applies}`) return;
+  studio.workflowReferenceSettled = `${applies}`;
+  if (!applies) {
+    if (state.status !== "hidden") renderMedia(studio.mode);
+    return;
+  }
+  withMediaLock(() => studio.requestBusy ? { error: true } : applyWorkflowReferenceSync())
+    .catch((error) => ({ error }))
+    .then(({ error }) => {
+      if (!error) return;
+      studio.workflowReferenceSettled = false;
+      studio.workflowReferenceRetryAt = Date.now() + 5000;
+    });
 }
 
 function bindActiveWorkflowReferenceMedia(inventory) {
@@ -825,9 +939,11 @@ function bindMediaActions(mode) {
       event.stopPropagation();
       try {
         const removedAssetId = button.dataset.removeAsset;
-        const result = await removeMedia(studio.sessionId, removedAssetId);
-        studio.assets = result.assets;
-        forgetWorkflowReferenceAsset(removedAssetId);
+        await withMediaLock(async () => {
+          const result = await removeMedia(studio.sessionId, removedAssetId);
+          studio.assets = result.assets;
+          forgetWorkflowReferenceAsset(removedAssetId);
+        });
         renderMedia(mode);
       } catch (error) {
         showToast(error.code || "Remove failed", error.message, error.details);
@@ -897,11 +1013,13 @@ function bindMediaActions(mode) {
     studio.root.querySelectorAll(".is-file-replace-target").forEach((item) => item.classList.remove("is-file-replace-target"));
     if (sourceId) {
       if (!targetId || sourceId === targetId) return;
-      const modeAssets = studio.assets.filter((asset) => asset.mode === mode);
-      const reorderedAssets = moveOntoTarget(modeAssets, sourceId, targetId);
       try {
-        const result = await reorderMedia(studio.sessionId, mode, reorderedAssets.map((asset) => asset.id));
-        studio.assets = result.assets;
+        await withMediaLock(async () => {
+          const modeAssets = studio.assets.filter((asset) => asset.mode === mode);
+          const reorderedAssets = moveOntoTarget(modeAssets, sourceId, targetId);
+          const result = await reorderMedia(studio.sessionId, mode, reorderedAssets.map((asset) => asset.id));
+          studio.assets = result.assets;
+        });
         renderMedia(mode);
       } catch (error) {
         showToast(error.code || "Reorder failed", error.message, error.details);
@@ -939,13 +1057,15 @@ async function uploadFiles(mode, files, replaceAssetId = null) {
   showToast("Processing media", "Creating previews and the ordered contact sheet…");
   const previousAssets = [...studio.assets];
   try {
-    const result = await uploadMedia(studio.sessionId, mode, files, replaceAssetId);
-    studio.sessionId = result.session_id;
-    studio.assets = replaceAssetId ? result.assets : [...studio.assets, ...result.assets];
-    // A manual Replace changes the Prompt Writer copy independently of its
-    // workflow source. Drop any workflow binding only after replacement
-    // succeeds; the Active workflow images panel will then offer Add again.
-    if (replaceAssetId) forgetWorkflowReferenceAsset(replaceAssetId);
+    await withMediaLock(async () => {
+      const result = await uploadMedia(studio.sessionId, mode, files, replaceAssetId);
+      studio.sessionId = result.session_id;
+      studio.assets = replaceAssetId ? result.assets : [...studio.assets, ...result.assets];
+      // A manual Replace changes the Prompt Writer copy independently of its
+      // workflow source. Drop any workflow binding only after replacement
+      // succeeds; the Active workflow images panel will then offer Add again.
+      if (replaceAssetId) forgetWorkflowReferenceAsset(replaceAssetId);
+    });
     renderMedia(mode);
     hideToast();
     if (audioWasAdded(previousAssets, studio.assets)) {
@@ -1058,10 +1178,10 @@ async function resampleCurrentVideo(options = null) {
   syncFrameCountControls(preview, selectedCount);
   setSheetUpdating(true);
   try {
-    const result = await resampleMedia(studio.sessionId, asset.id, {
+    const result = await withMediaLock(() => resampleMedia(studio.sessionId, asset.id, {
       frame_count: selectedCount,
       include_endpoints: includeEndpoints,
-    });
+    }));
     Object.assign(asset, result.asset);
     openVideoPreview(asset);
     renderMedia(studio.mode);
@@ -1196,9 +1316,14 @@ function clearCurrentPrompts({ notify = true } = {}) {
 async function clearCurrentMedia({ notify = true } = {}) {
   if (!studio || studio.requestBusy) return false;
   try {
-    const result = await clearMedia(studio.sessionId, studio.mode);
-    studio.assets = result.assets;
-    if (studio.mode === "Reference") studio.workflowReferenceBindings = {};
+    await withMediaLock(async () => {
+      const { mode } = studio;
+      const result = await clearMedia(studio.sessionId, mode);
+      studio.assets = result.assets;
+      if (mode === "Reference") {
+        for (const binding of Object.values(studio.workflowReferenceBindings)) forgetWorkflowReferenceAsset(binding.asset_id);
+      }
+    });
     closeVideoPreview();
     closeImagePreview();
     renderMedia(studio.mode);
@@ -1930,6 +2055,7 @@ async function startGenerationPreview() {
     await cancel();
     return;
   }
+  if (!await providerReadyForRequest()) return;
   if (!studio.selectedModel) {
     showToast("No prompt model selected", "Choose a local model, connect llama.cpp, or configure an API provider.");
     return;
@@ -1938,6 +2064,7 @@ async function startGenerationPreview() {
     showToast("Model setup is incomplete", studio.selectedModel.setup_message || `Missing: ${studio.selectedModel.missing_dependencies.join(", ")}. Open the model menu to finish setup.`);
     return;
   }
+  if (!await syncWorkflowReferencesForRequest()) return;
   if (!generationModeIsAvailable()) return;
   if (!await prepareWriterRequest()) return;
   const modelName = studio.selectedModel.name.split("/").pop();
@@ -2256,16 +2383,17 @@ function syncActiveModelSummary(runtimeSummary = null) {
       : model?.family === "api"
         ? `api-${model.api_preset || studio.apiProviderConfig?.preset || "custom"}`
         : "direct";
+  const waiting = !model && studio.settingsProvider === "api" && !studio.apiProviderConnection && canAutoConnectProvider(studio.apiProviderConfig);
   modelIcon.textContent = "";
   modelIcon.dataset.providerIcon = providerIcon;
-  studio.root.querySelector("[data-active-model-name]").textContent = model ? model.name.split("/").pop() : "No compatible prompt model";
+  studio.root.querySelector("[data-active-model-name]").textContent = model ? model.name.split("/").pop() : waiting ? "Waiting for API provider" : "No compatible prompt model";
   studio.root.querySelector("[data-active-model-source]").textContent = model?.family === "external"
     ? "External server"
     : model?.family === "ollama"
       ? "Ollama · local service"
       : model?.family === "api"
         ? `${model.api_preset} · API provider`
-      : model ? localRuntimeLabel() : "Open Settings to configure";
+      : model ? localRuntimeLabel() : waiting ? studio.apiProviderConfig.base_url : "Open Settings to configure";
   if (runtimeSummary != null) studio.root.querySelector("[data-active-runtime-summary]").textContent = runtimeSummary;
 }
 
@@ -3028,26 +3156,13 @@ async function connectConfiguredApiProvider(form) {
     gemini_reasoning_effort: form.elements.gemini_reasoning_effort?.value || studio.apiProviderConfig.gemini_reasoning_effort || "minimal",
     custom_images: Boolean(form.elements.custom_images?.checked),
     custom_context_tokens: Number.isInteger(contextValue) && contextValue >= 4096 ? contextValue : null,
+    // A key is never saved, so a connection that used one cannot be restored.
+    auto_connect: !form.elements.api_key?.value,
   };
   submit.disabled = true;
   submit.textContent = "Connecting…";
   try {
-    const result = await probeApiProvider({
-      preset: config.preset,
-      base_url: config.base_url,
-      model_id: config.model_id,
-      credential: {
-        source: "session",
-        value: form.elements.api_key?.value || "",
-      },
-      custom_capabilities: {
-        images: config.custom_images,
-        context_tokens: config.custom_context_tokens,
-      },
-      provider_options: {
-        reasoning_effort: config.gemini_reasoning_effort,
-      },
-    });
+    const result = await probeApiProvider(providerProbeRequest(config, form.elements.api_key?.value || ""));
     if (studio.apiProviderConnection?.id && studio.apiProviderConnection.id !== result.connection.id) {
       disconnectApiProvider(studio.apiProviderConnection.id).catch(() => {});
     }
@@ -3078,6 +3193,65 @@ async function connectConfiguredApiProvider(form) {
   }
 }
 
+/** The saved Custom provider, when the user chose it and is not editing its settings. */
+function autoConnectConfig() {
+  const wanted = studio.settingsProvider === "api" || studio.selectedModel?.family === "api";
+  const editing = document.activeElement?.closest?.("[data-api-provider-form]");
+  return wanted && !editing && canAutoConnectProvider(studio.apiProviderConfig) ? studio.apiProviderConfig : null;
+}
+
+const providerAutoConnect = createProviderAutoConnect({
+  config: autoConnectConfig,
+  connection: () => studio.apiProviderConnection,
+  probe: probeApiProvider,
+  verify: (id) => getApiProviderModels(id, { refresh: false }),
+  discard: (id) => { disconnectApiProvider(id).catch(() => {}); },
+  failed: (error) => { studio.apiProviderError = error; },
+  expired: (error) => {
+    studio.apiProviderConnection = null;
+    studio.apiProviderModels = [];
+    studio.apiProviderError = error;
+    studio.models = studio.models.filter((model) => model.family !== "api");
+    if (studio.selectedModel?.family === "api") selectModel(null, { preserveSettingsProvider: true });
+  },
+  connected: (result) => {
+    studio.apiProviderConnection = result.connection;
+    studio.apiProviderModels = result.models || [];
+    studio.apiProviderError = null;
+    studio.models = [...studio.models.filter((model) => model.family !== "api"), ...studio.apiProviderModels];
+    const model = result.model || apiProviderModelForSettings();
+    if (model) selectModel(model, { preserveSettingsProvider: studio.root.classList.contains("is-settings-open") });
+    else renderInferenceSettings();
+  },
+});
+
+/** Reconnect after a ComfyUI restart or when the provider starts. */
+function watchApiProvider() {
+  if (!providerAutoConnect.waiting() || Date.now() < studio.apiProviderRetryAt) return;
+  studio.apiProviderRetryAt = Infinity;
+  void providerAutoConnect.ensure().finally(() => { studio.apiProviderRetryAt = Date.now() + PROVIDER_RETRY_MS; });
+}
+
+/** A ComfyUI restart removes the provider connection and the uploaded media. */
+async function restoreBackendSession() {
+  await providerAutoConnect.ensure({ verify: true });
+  await withMediaLock(reconcileMedia).catch(() => {});
+  studio.workflowReferenceSettled = false;
+}
+
+/** Check the connection before a request. Return false when the request must stop. */
+async function providerReadyForRequest() {
+  if (studio.providerCheckPending) return false;
+  if (studio.selectedModel && studio.selectedModel.family !== "api") return true;
+  studio.providerCheckPending = true;
+  try {
+    await providerAutoConnect.ensure({ verify: true });
+    return !studio.requestBusy;
+  } finally {
+    studio.providerCheckPending = false;
+  }
+}
+
 async function disconnectConfiguredApiProvider({ announce = true } = {}) {
   const connection = studio.apiProviderConnection;
   const wasSelected = studio.selectedModel?.family === "api";
@@ -3087,6 +3261,8 @@ async function disconnectConfiguredApiProvider({ announce = true } = {}) {
     } catch {}
   }
   studio.apiProviderConnection = null;
+  studio.apiProviderConfig.auto_connect = false;
+  saveApiProviderConfig(localStorage, studio.apiProviderConfig);
   studio.apiProviderModels = [];
   studio.apiProviderError = null;
   studio.models = studio.models.filter((model) => model.family !== "api");
@@ -3149,6 +3325,7 @@ async function refreshModels({ forQueue = false } = {}) {
     studio.models = [...result.models, ...(ollamaStatus.compatible_models || []), ...studio.apiProviderModels];
     studio.externalModel = null;
     studio.externalServerError = null;
+    watchApiProvider();
     if (studio.externalServerConfig) {
       try {
         const external = await probeExternalServer(studio.externalServerConfig);
@@ -3317,6 +3494,7 @@ async function submitLyricsRefinement() {
     showToast("Describe the Lyrics", "Add an instruction or include a Music Brief to create new Lyrics.");
     return;
   }
+  if (!await providerReadyForRequest()) return;
   if (!studio.selectedModel) {
     showToast("No prompt model selected", "Choose a local model, connect llama.cpp, or configure an API provider.");
     return;
@@ -3369,6 +3547,14 @@ async function submitLyricsRefinement() {
   }
 }
 
+/** A saved sequence can use workflow images that the Writer never saw. Do not add them during refinement. */
+function workflowReferencesMatchSequence() {
+  const saved = studio.continuumSequence?.downstream_reference_inventory;
+  const { status, inventory } = workflowReferenceState();
+  return Boolean(saved) && status === "ready"
+    && sameContinuumReferenceInventory(saved, bindActiveWorkflowReferenceMedia(inventory));
+}
+
 async function submitRefinement() {
   const panel = studio.root.querySelector("[data-refine-panel]");
   const submit = panel.querySelector("[data-refine-submit]");
@@ -3402,6 +3588,7 @@ async function submitRefinement() {
       return;
     }
   }
+  if (!await providerReadyForRequest()) return;
   if (!studio.selectedModel) {
     showToast("No prompt model selected", "Choose a local model, connect llama.cpp, or configure an API provider.");
     return;
@@ -3410,6 +3597,7 @@ async function submitRefinement() {
     showToast("Model setup is incomplete", studio.selectedModel.setup_message || `Missing: ${studio.selectedModel.missing_dependencies.join(", ")}.`);
     return;
   }
+  if (continuumRefinement && !workflowReferencesMatchSequence() && !await syncWorkflowReferencesForRequest()) return;
   if (!generationModeIsAvailable({ continuumRefinement })) return;
   let downstreamReferenceInventory = null;
   if (continuumRefinement) {
@@ -4309,14 +4497,20 @@ function createStudio({ forQueue = false } = {}) {
   syncSystemPromptEditors();
   setMusicSystemPromptProfile(studio.musicSystemPromptProfile);
   studio.initialModels = refreshModels({ forQueue });
+  setInterval(() => {
+    watchApiProvider();
+    watchWorkflowReferences();
+  }, 1000);
+  onComfyReconnected(() => { void restoreBackendSession(); });
   return studio;
 }
 
 async function prepareQueue(count, isCurrent, progress) {
   const current = createStudio({ forQueue: true });
   await current.initialModels;
-  if (!current.selectedModel && current.preferredProvider === "api") {
-    throw new Error("Reconnect the API provider in Prompt Writer before queueing. The previous session has ended.");
+  await providerAutoConnect.ensure({ verify: true });
+  if (!current.selectedModel && current.settingsProvider === "api") {
+    throw new Error("The API provider is not connected. Start its server, or connect it in Prompt Writer settings.");
   }
   const { mode, generationTarget, selectedModel } = current;
   const brief = currentBriefTextarea().value;

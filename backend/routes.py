@@ -1151,7 +1151,9 @@ async def get_api_provider_models(request: web.Request) -> web.Response:
     if not connection_id:
         return _error("INVALID_REQUEST", "A provider connection ID is required.", status=400)
     try:
-        result = await asyncio.to_thread(API_PROVIDER_BACKEND.list_models, connection_id)
+        result = await asyncio.to_thread(
+            API_PROVIDER_BACKEND.list_models, connection_id, refresh=body.get("refresh") is not False,
+        )
     except ModelError as error:
         return _error(error.code, error.message, status=_model_error_status(error), details=error.details)
     return web.json_response(result)

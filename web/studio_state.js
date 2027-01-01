@@ -274,6 +274,11 @@ export function saveUserPreferences(storage, state) {
   storage?.setItem(USER_PREFERENCES_STORAGE_KEY, JSON.stringify(safe));
 }
 
+/** Only Custom endpoints can connect without a key. Other presets need the session key. */
+export function canAutoConnectProvider(config) {
+  return config?.preset === "custom" && Boolean(config.base_url?.trim()) && config.auto_connect !== false;
+}
+
 export function loadApiProviderConfig(storage = globalThis.localStorage) {
   try {
     const value = JSON.parse(storage?.getItem(API_PROVIDER_STORAGE_KEY) || "null");
@@ -285,6 +290,7 @@ export function loadApiProviderConfig(storage = globalThis.localStorage) {
       gemini_reasoning_effort: ["minimal", "low", "medium", "high"].includes(value.gemini_reasoning_effort) ? value.gemini_reasoning_effort : "minimal",
       custom_images: value.custom_images === true,
       custom_context_tokens: Number.isInteger(value.custom_context_tokens) ? value.custom_context_tokens : null,
+      auto_connect: value.auto_connect !== false,
     };
   } catch {
     return null;
@@ -303,6 +309,7 @@ export function saveApiProviderConfig(storage, config) {
     gemini_reasoning_effort: ["minimal", "low", "medium", "high"].includes(config.gemini_reasoning_effort) ? config.gemini_reasoning_effort : "minimal",
     custom_images: config.custom_images === true,
     custom_context_tokens: Number.isInteger(config.custom_context_tokens) ? config.custom_context_tokens : null,
+    auto_connect: config.auto_connect !== false,
   };
   storage?.setItem(API_PROVIDER_STORAGE_KEY, JSON.stringify(safe));
 }
@@ -444,6 +451,11 @@ export function restoredModelAfterDiscovery(state, { forQueue = false } = {}) {
   // a local inference runtime behind a closed Writer window.
   if (forQueue && state.preferredProvider === "api") {
     return state.apiProviderModels?.find(model => model.remote_model === state.apiProviderConfig?.model_id) || null;
+  }
+  if (state.preferredProvider === "api") {
+    const model = state.apiProviderModels?.find((item) => item.remote_model === state.apiProviderConfig?.model_id);
+    // A Custom provider reconnects by itself. A local fallback would replace the saved choice.
+    if (model || canAutoConnectProvider(state.apiProviderConfig)) return model || null;
   }
   const preferredDirect = state.models.find((model) => model.family === "gguf" && model.id === state.preferredDirectModelId && model.runtime_ready);
   const preferredProviderModel = state.preferredProvider === "direct"
@@ -637,6 +649,13 @@ export function createStudioState({ sessionId, storage = globalThis.localStorage
     assets: [],
     workflowReferenceBindings: {},
     workflowReferenceImportBusy: false,
+    workflowReferenceDismissed: new Set(),
+    workflowReferenceSignature: null,
+    workflowReferenceObserved: null,
+    workflowReferenceSettled: false,
+    workflowReferenceRetryAt: 0,
+    referenceSyncPending: false,
+    mediaTask: Promise.resolve(),
     previewAssetId: null,
     audioSupported: false,
     models: [],
@@ -668,6 +687,8 @@ export function createStudioState({ sessionId, storage = globalThis.localStorage
     apiProviderModels: [],
     apiProviderPresets: [],
     apiProviderError: null,
+    apiProviderRetryAt: 0,
+    providerCheckPending: false,
     ggufRuntimeDiagnostics: null,
     ggufRuntimeDiagnosticsLoading: false,
     runtimeWarningShown: false,

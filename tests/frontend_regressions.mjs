@@ -83,6 +83,10 @@ const {
   isPersistedDraftMode,
   resetModeDraft,
 } = await import(`data:text/javascript;base64,${stateEncoded}`);
+const autoSyncSource = await readFile(new URL("../web/auto_sync.js", import.meta.url), "utf8");
+const { createProviderAutoConnect, planWorkflowImageSync, workflowImageOrder } = await import(
+  `data:text/javascript;base64,${Buffer.from(autoSyncSource).toString("base64")}`
+);
 const settingsSource = await readFile(new URL("../web/settings.js", import.meta.url), "utf8");
 const settingsEncoded = Buffer.from(settingsSource).toString("base64");
 const { settingsMarkup } = await import(`data:text/javascript;base64,${settingsEncoded}`);
@@ -1597,6 +1601,7 @@ test("API provider storage persists configuration but never secret values", () =
     gemini_reasoning_effort: "minimal",
     custom_images: true,
     custom_context_tokens: 32768,
+    auto_connect: true,
   });
 });
 
@@ -1871,7 +1876,7 @@ test("clear prompts removes brief and generated output while preserving lyrics a
   assert.match(mainSource, /data-clear-prompts><strong>Clear prompts<\/strong><small>Keep media<\/small>/);
   assert.match(mainSource, /data-clear-all><strong>Clear all<\/strong><small>Media and prompts<\/small>/);
   assert.match(mainSource, /if \(!await clearCurrentMedia\(\{ notify: false \}\)\) return;/);
-  assert.match(mainSource, /async function clearCurrentMedia\(\{ notify = true \} = \{\}\)[\s\S]{0,320}studio\.workflowReferenceBindings = \{\};/);
+  assert.match(mainSource, /async function clearCurrentMedia\(\{ notify = true \} = \{\}\)[\s\S]{0,480}forgetWorkflowReferenceAsset\(binding\.asset_id\);/);
   assert.match(mainSource, /function clearCurrentPrompts[\s\S]{0,420}studio\.continuumSequence = draft\.continuum \|\| null;[\s\S]{0,700}studio\.modeDrafts\[studio\.mode\] = draft;/);
   assert.match(stylesSource, /\.h3ps-clear-control \{[^}]*display: inline-flex;[^}]*border-radius: 7px;/);
   assert.match(stylesSource, /\.h3ps-clear-menu \{[^}]*right: -20px;[^}]*width: max-content;[^}]*max-width: calc\(100vw - 24px\);/);
@@ -2974,6 +2979,12 @@ test("expired API sessions do not switch a closed Writer to a local runtime", ()
   assert.equal(restoredModelAfterDiscovery(state, { forQueue: true }), null);
   const api = { family: "api", remote_model: "selected" };
   assert.equal(restoredModelAfterDiscovery({ ...state, apiProviderModels: [api], apiProviderConfig: { model_id: "selected" } }, { forQueue: true }), api);
+
+  // An open Writer also waits for a provider that reconnects by itself.
+  const custom = { preset: "custom", base_url: "http://127.0.0.1:8000/v1", model_id: "selected" };
+  assert.equal(restoredModelAfterDiscovery({ ...state, apiProviderConfig: custom }), null);
+  assert.equal(restoredModelAfterDiscovery({ ...state, apiProviderConfig: { ...custom, auto_connect: false } }), local);
+  assert.equal(restoredModelAfterDiscovery({ ...state, apiProviderConfig: { ...custom, preset: "openai" } }), local);
 });
 
 test("Conveyor waits for prior H3 jobs and Basalt cleanup, then accepts an idle resident model", async () => {
@@ -2995,4 +3006,113 @@ test("Conveyor idle wait respects cancellation and missing activity data", async
   let calls = 0;
   await assert.rejects(waitForConveyorIdle({ ...opts, check() { if (++calls === 3) throw Error("cancel"); } }), /cancel/);
   await assert.rejects(waitForConveyorIdle({ ...opts, check() {}, read: async () => ({}) }), { code: "QUEUE_STATUS_UNAVAILABLE" });
+});
+
+function providerHarness(overrides = {}) {
+  const state = {
+    config: { preset: "custom", base_url: "http://127.0.0.1:8000/v1", model_id: "m" },
+    connection: null, probes: 0, discarded: [], errors: [],
+  };
+  const auto = createProviderAutoConnect({
+    config: () => state.config,
+    connection: () => state.connection,
+    probe: async () => ({ connection: { id: `c${++state.probes}` } }),
+    verify: async () => ({}),
+    connected: (result) => { state.connection = result.connection; },
+    expired: () => { state.connection = null; },
+    failed: (error) => state.errors.push(error.code),
+    discard: (id) => state.discarded.push(id),
+    ...overrides,
+  });
+  return { auto, state };
+}
+
+const codeError = (code) => Object.assign(new Error(code), { code });
+
+test("provider auto-connect retries an unavailable server and shares concurrent attempts", async () => {
+  let online = false;
+  let calls = 0;
+  const { auto, state } = providerHarness({
+    probe: async () => {
+      calls += 1;
+      if (!online) throw codeError("API_PROVIDER_UNAVAILABLE");
+      return { connection: { id: "c1" } };
+    },
+  });
+  assert.equal(await auto.ensure(), false);
+  assert.equal(auto.waiting(), true);
+  online = true;
+  assert.deepEqual(await Promise.all([auto.ensure(), auto.ensure()]), [true, true]);
+  assert.equal(calls, 2);
+  assert.equal(state.connection.id, "c1");
+  assert.equal(auto.waiting(), false);
+});
+
+test("provider auto-connect replaces only a connection that the backend lost", async () => {
+  let code = "API_PROVIDER_UNAVAILABLE";
+  const { auto, state } = providerHarness({ verify: async () => { throw codeError(code); } });
+  state.connection = { id: "old" };
+  assert.equal(await auto.ensure({ verify: true }), true);
+  assert.equal(state.connection.id, "old");
+  code = "API_CONNECTION_EXPIRED";
+  assert.equal(await auto.ensure({ verify: true }), true);
+  assert.equal(state.connection.id, "c1");
+});
+
+test("provider auto-connect discards a result after the settings change", async () => {
+  let finish;
+  const { auto, state } = providerHarness({ probe: () => new Promise((resolve) => { finish = resolve; }) });
+  const pending = auto.ensure();
+  state.config = null;
+  finish({ connection: { id: "late" } });
+  assert.equal(await pending, false);
+  assert.equal(state.connection, null);
+  assert.deepEqual(state.discarded, ["late"]);
+});
+
+test("provider auto-connect stops after an authentication failure until settings change", async () => {
+  let calls = 0;
+  const { auto, state } = providerHarness({ probe: async () => { calls += 1; throw codeError("API_AUTHENTICATION_FAILED"); } });
+  await auto.ensure();
+  await auto.ensure();
+  assert.equal(calls, 1);
+  assert.equal(auto.waiting(), false);
+  state.config = { ...state.config, model_id: "other" };
+  assert.equal(auto.waiting(), true);
+});
+
+const workflowImage = (key, identity) => ({ key, source_identity: identity, importable: true, file: {}, label: key, input_name: key });
+const referenceAsset = (id, type = "image") => ({ id, type, mode: "Reference" });
+const imageBinding = (id, identity) => ({ asset_id: id, source_identity: identity });
+
+test("workflow image sync reuses moved images and keeps manual media in place", () => {
+  const assets = [referenceAsset("a"), referenceAsset("manual"), referenceAsset("b")];
+  const candidates = [workflowImage("1", "B"), workflowImage("2", "A")];
+  const plan = planWorkflowImageSync(candidates, { 1: imageBinding("a", "A"), 2: imageBinding("b", "B") }, assets);
+  assert.deepEqual([plan.uploads, plan.removals, plan.skipped], [[], [], 0]);
+  assert.equal(plan.bindings[1].asset_id, "b");
+  assert.equal(plan.bindings[2].asset_id, "a");
+  assert.deepEqual(workflowImageOrder(candidates, plan.bindings, assets), ["b", "manual", "a"]);
+  assert.equal(workflowImageOrder(candidates, plan.bindings, [assets[2], assets[1], assets[0]]), null);
+});
+
+test("workflow image sync replaces changed images, drops unused ones and honours removals", () => {
+  const bindings = { 1: imageBinding("a", "A"), 2: imageBinding("b", "B") };
+  const assets = [referenceAsset("a"), referenceAsset("b"), referenceAsset("manual")];
+  const plan = planWorkflowImageSync([workflowImage("1", "C")], bindings, assets);
+  assert.deepEqual(plan.uploads.map((item) => item.source_identity), ["C"]);
+  assert.deepEqual(plan.removals, ["a", "b"]);
+  const dismissed = planWorkflowImageSync([workflowImage("1", "C")], {}, [], new Set(["C"]));
+  assert.deepEqual([dismissed.uploads, dismissed.skipped], [[], 0]);
+  // A duplicate of a removed image stays when its own asset is still present.
+  assert.equal(planWorkflowImageSync([workflowImage("1", "A")], bindings, assets, new Set(["A"])).bindings[1].asset_id, "a");
+});
+
+test("workflow image sync respects the image and file limits", () => {
+  const wanted = [workflowImage("1", "A"), workflowImage("2", "B")];
+  const images = Array.from({ length: 8 }, (_, index) => referenceAsset(`m${index}`));
+  const plan = planWorkflowImageSync(wanted, {}, images);
+  assert.deepEqual([plan.uploads.length, plan.skipped], [1, 1]);
+  const full = [...images, ...Array.from({ length: 4 }, (_, index) => referenceAsset(`v${index}`, "video"))];
+  assert.equal(planWorkflowImageSync(wanted, {}, full).skipped, 2);
 });
